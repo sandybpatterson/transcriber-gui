@@ -33,7 +33,10 @@ jobs:
           python-version: "3.11"
 
       - name: Syntax check (fail fast before the long install)
-        run: python -m py_compile main.py core/*.py ui/*.py exporters.py
+        # NOTE: no shell globs here -- PowerShell passes "core/*.py" through
+        # literally and py_compile dies on it (first build failed exactly
+        # that way). compileall takes directories and recurses, no glob.
+        run: python -m compileall -q main.py core ui exporters.py
 
       - name: Install dependencies
         run: |
