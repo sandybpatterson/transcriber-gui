@@ -1,0 +1,524 @@
+"""Podcasts tab for Scribe Studio: subscribe to podcast RSS feeds,
+browse episodes, preview audio, and queue episodes for transcription.
+
+Threading follows the repo's rules (see CLAUDE.md and
+BatchSetupDialog.closeEvent): signal handlers are real bound methods
+with a ``self.sender() is self._worker`` identity guard, and a stuck
+thread is never waited on or disconnected -- stop is terminate()
+only. The hydration worker is metadata-only and short-lived, so
+terminate() is acceptable here exactly as in BatchSetupDialog.
+"""
+
+from __future__ import annotations
+
+import uuid
+from datetime import timezone
+from typing import Optional
+
+from PySide6.QtCore import QObject, QSettings, Qt, QThread, QUrl, Signal
+from PySide6.QtWidgets import (
+    QFileDialog,
+    QHBoxLayout,
+    QLabel,
+    QLineEdit,
+    QListWidget,
+    QListWidgetItem,
+    QPushButton,
+    QSplitter,
+    QVBoxLayout,
+    QWidget,
+)
+
+try:
+    from PySide6.QtMultimedia import QAudioOutput, QMediaPlayer
+
+    _MULTIMEDIA = True
+except ImportError:  # QtMultimedia not installed: no audio preview.
+    _MULTIMEDIA = False
+
+from core.podcasts import Episode, PodcastFeed, fetch_rss_feed, parse_podcast_import_file
+
+_SETTINGS_KEY = "podcast_feeds"
+_ALL_EPISODES = "__all__"
+
+
+def _format_duration(seconds) -> str:
+    """Seconds -> "H:MM:SS" (or "M:SS" under an hour), "" when unknown."""
+    if seconds is None or seconds < 0:
+        return ""
+    total = int(seconds)
+    minutes, secs = divmod(total, 60)
+    hours, minutes = divmod(minutes, 60)
+    if hours:
+        return f"{hours:d}:{minutes:02d}:{secs:02d}"
+    return f"{minutes:d}:{secs:02d}"
+
+
+def _pub_date_key(episode: Episode) -> float:
+    """Sortable epoch seconds for an episode's pub_date.
+
+    Undated episodes sort last (``-inf``); naive datetimes are read
+    as UTC so aware/naive dates never raise on comparison.
+    """
+    if episode.pub_date is None:
+        return float("-inf")
+    dt = episode.pub_date
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=timezone.utc)
+    return dt.timestamp()
+
+
+def _newest_first(episodes: list[Episode]) -> list[Episode]:
+    """Episodes newest first by pub_date; undated last, in feed order."""
+    return sorted(episodes, key=_pub_date_key, reverse=True)
+
+
+def _make_queue_item(episode: Episode, show_title: str) -> dict:
+    """One queue-item dict in the shared contract shape (see Up Next)."""
+    return {
+        "id": uuid.uuid4().hex,
+        "source_type": "episode",
+        "title": episode.title,
+        "subtitle": show_title,
+        "audio_url_or_path": episode.audio_url,
+        "duration_seconds": float(episode.duration_seconds)
+        if episode.duration_seconds is not None
+        else None,
+        "language": None,
+        "diarize": False,
+        "status": "queued",
+        "transcript_path": None,
+        "error": "",
+    }
+
+
+class FeedHydrationWorker(QObject):
+    """Fetch RSS feeds on a background thread (network, blocking).
+
+    Emits one result per feed URL, then finished().
+    """
+
+    feed_loaded = Signal(str, object)  # feed_url, PodcastFeed
+    feed_failed = Signal(str, str)  # feed_url, error message
+    finished = Signal()
+
+    def __init__(self, feed_urls: list[str], parent=None):
+        super().__init__(parent)
+        self._feed_urls = list(feed_urls)
+
+    def run(self) -> None:
+        try:
+            for feed_url in self._feed_urls:
+                try:
+                    feed = fetch_rss_feed(feed_url)
+                except Exception as exc:  # noqa: BLE001 - surfaced as status
+                    self.feed_failed.emit(feed_url, str(exc))
+                else:
+                    self.feed_loaded.emit(feed_url, feed)
+        finally:
+            self.finished.emit()
+
+
+class PodcastsTab(QWidget):
+    queue_requested = Signal(list)  # list of queue-item dicts, for Up Next
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self._settings = QSettings("TranscriberGUI", "TranscriberGUI")
+        self._feed_urls: list[str] = self._load_stored_feeds()
+        self._feeds: dict[str, PodcastFeed] = {}  # feed_url -> loaded feed
+        self._worker: Optional[FeedHydrationWorker] = None
+        self._thread: Optional[QThread] = None
+        self._current_episodes: list[Episode] = []
+        self._current_show_title: str = ""
+        self._episode_show_titles: dict[int, str] = {}
+        self._preview_player = None
+        self._preview_output = None
+        self._preview_url: str = ""
+
+        self._build_ui()
+        self._refresh_show_list()
+        if self._feed_urls:
+            self._start_hydration(self._feed_urls)
+
+    # ------------------------------------------------------------------
+    # UI construction
+    # ------------------------------------------------------------------
+    def _build_ui(self) -> None:
+        layout = QVBoxLayout(self)
+
+        # Top bar: import file + add RSS URL.
+        top_bar = QHBoxLayout()
+        self._import_button = QPushButton("Import File...")
+        self._import_button.clicked.connect(self._on_import_file_clicked)
+        top_bar.addWidget(self._import_button)
+        self._rss_input = QLineEdit()
+        self._rss_input.setPlaceholderText("Paste an RSS feed URL...")
+        self._rss_input.returnPressed.connect(self._on_add_rss_clicked)
+        top_bar.addWidget(self._rss_input, 1)
+        self._add_rss_button = QPushButton("Add RSS URL")
+        self._add_rss_button.clicked.connect(self._on_add_rss_clicked)
+        top_bar.addWidget(self._add_rss_button)
+        layout.addLayout(top_bar)
+
+        # Body: shows on the left, episode detail on the right.
+        splitter = QSplitter(Qt.Orientation.Horizontal)
+        self._show_list = QListWidget()
+        self._show_list.currentRowChanged.connect(self._on_show_selected)
+        splitter.addWidget(self._show_list)
+
+        detail = QWidget()
+        detail_layout = QVBoxLayout(detail)
+        self._show_title_label = QLabel("")
+        font = self._show_title_label.font()
+        font.setBold(True)
+        font.setPointSize(font.pointSize() + 2)
+        self._show_title_label.setFont(font)
+        detail_layout.addWidget(self._show_title_label)
+        self._show_info_label = QLabel("")
+        self._show_info_label.setWordWrap(True)
+        detail_layout.addWidget(self._show_info_label)
+        self._search_input = QLineEdit()
+        self._search_input.setPlaceholderText("Search episodes...")
+        self._search_input.textChanged.connect(self._on_search_changed)
+        detail_layout.addWidget(self._search_input)
+        self._episode_list = QListWidget()
+        self._episode_list.currentItemChanged.connect(self._on_episode_selected)
+        detail_layout.addWidget(self._episode_list, 1)
+
+        episode_buttons = QHBoxLayout()
+        self._preview_button = QPushButton("Preview")
+        self._preview_button.clicked.connect(self._on_preview_clicked)
+        if not _MULTIMEDIA:
+            self._preview_button.setEnabled(False)
+            self._preview_button.setToolTip("Audio preview needs QtMultimedia.")
+        episode_buttons.addWidget(self._preview_button)
+        self._queue_button = QPushButton("+ Up Next")
+        self._queue_button.clicked.connect(self._on_queue_selected_clicked)
+        episode_buttons.addWidget(self._queue_button)
+        self._queue_latest_button = QPushButton("Queue Latest 3")
+        self._queue_latest_button.clicked.connect(self._on_queue_latest_clicked)
+        episode_buttons.addWidget(self._queue_latest_button)
+        episode_buttons.addStretch(1)
+        detail_layout.addLayout(episode_buttons)
+        splitter.addWidget(detail)
+        splitter.setStretchFactor(0, 1)
+        splitter.setStretchFactor(1, 2)
+        layout.addWidget(splitter, 1)
+
+        # Bottom bar: remove feed + status.
+        bottom_bar = QHBoxLayout()
+        self._remove_feed_button = QPushButton("Remove feed")
+        self._remove_feed_button.clicked.connect(self._on_remove_feed_clicked)
+        bottom_bar.addWidget(self._remove_feed_button)
+        self._status_label = QLabel("")
+        bottom_bar.addWidget(self._status_label, 1)
+        layout.addLayout(bottom_bar)
+
+    # ------------------------------------------------------------------
+    # Subscriptions (QSettings)
+    # ------------------------------------------------------------------
+    def _load_stored_feeds(self) -> list[str]:
+        value = self._settings.value(_SETTINGS_KEY, [])
+        if isinstance(value, str):
+            return [value] if value else []
+        if isinstance(value, (list, tuple)):
+            return [str(url) for url in value if url]
+        return []
+
+    def _save_stored_feeds(self) -> None:
+        self._settings.setValue(_SETTINGS_KEY, self._feed_urls)
+
+    def _subscribe(self, feed_url: str, hydrate: bool = True) -> bool:
+        """Add a feed URL if new. Returns True if it was added."""
+        feed_url = feed_url.strip()
+        if not feed_url or feed_url in self._feed_urls:
+            return False
+        self._feed_urls.append(feed_url)
+        self._save_stored_feeds()
+        self._refresh_show_list()
+        if hydrate:
+            self._start_hydration([feed_url])
+        return True
+
+    def _unsubscribe(self, feed_url: str) -> None:
+        if feed_url in self._feed_urls:
+            self._feed_urls.remove(feed_url)
+        self._feeds.pop(feed_url, None)
+        self._save_stored_feeds()
+        self._refresh_show_list()
+
+    # ------------------------------------------------------------------
+    # Top bar actions
+    # ------------------------------------------------------------------
+    def _on_import_file_clicked(self) -> None:
+        path, _ = QFileDialog.getOpenFileName(
+            self,
+            "Import podcast feeds",
+            "",
+            "Podcast imports (*.opml *.xml *.json *.txt *.csv)",
+        )
+        if not path:
+            return
+        try:
+            urls = parse_podcast_import_file(path)
+        except (OSError, ValueError) as exc:
+            self._set_status(f"Could not import file: {exc}")
+            return
+        added_urls = [url for url in urls if self._subscribe(url, hydrate=False)]
+        if added_urls:
+            self._start_hydration(added_urls)
+            added = len(added_urls)
+            self._set_status(f"Imported {added} feed{'s' if added != 1 else ''}")
+        elif urls:
+            self._set_status("All feeds in that file are already subscribed")
+        else:
+            self._set_status("No feed URLs found in that file")
+
+    def _on_add_rss_clicked(self) -> None:
+        url = self._rss_input.text().strip()
+        lowered = url.lower()
+        if not lowered.startswith(("http://", "https://")):
+            self._set_status("Enter an http(s) RSS feed URL")
+            return
+        if self._subscribe(url):
+            self._rss_input.clear()
+            self._set_status(f"Subscribed to {url}")
+        else:
+            self._set_status("Already subscribed to that feed")
+
+    def _on_remove_feed_clicked(self) -> None:
+        item = self._show_list.currentItem()
+        if item is None:
+            return
+        feed_url = item.data(Qt.ItemDataRole.UserRole)
+        if not feed_url or feed_url == _ALL_EPISODES:
+            return
+        self._unsubscribe(feed_url)
+        self._set_status("Feed removed")
+
+    # ------------------------------------------------------------------
+    # Show / episode lists
+    # ------------------------------------------------------------------
+    def _refresh_show_list(self) -> None:
+        selected = None
+        current = self._show_list.currentItem()
+        if current is not None:
+            selected = current.data(Qt.ItemDataRole.UserRole)
+        self._show_list.clear()
+        all_item = QListWidgetItem("All Episodes")
+        all_item.setData(Qt.ItemDataRole.UserRole, _ALL_EPISODES)
+        self._show_list.addItem(all_item)
+        for feed_url in self._feed_urls:
+            feed = self._feeds.get(feed_url)
+            title = feed.title if feed and feed.title else feed_url
+            item = QListWidgetItem(title)
+            item.setData(Qt.ItemDataRole.UserRole, feed_url)
+            self._show_list.addItem(item)
+        if selected is not None:
+            for row in range(self._show_list.count()):
+                if self._show_list.item(row).data(Qt.ItemDataRole.UserRole) == selected:
+                    self._show_list.setCurrentRow(row)
+                    break
+            else:
+                self._show_list.setCurrentRow(0)
+        elif self._show_list.count():
+            self._show_list.setCurrentRow(0)
+
+    def _on_show_selected(self, row: int) -> None:
+        if row < 0:
+            return
+        item = self._show_list.item(row)
+        feed_url = item.data(Qt.ItemDataRole.UserRole)
+        self._stop_preview()
+        if feed_url == _ALL_EPISODES:
+            self._show_title_label.setText("All Episodes")
+            self._show_info_label.setText("")
+            episodes: list[Episode] = []
+            show_titles: dict[str, str] = {}
+            for url in self._feed_urls:
+                feed = self._feeds.get(url)
+                if feed is None:
+                    continue
+                show_titles[url] = feed.title or url
+                episodes.extend(feed.episodes)
+            self._current_show_title = ""
+            self._current_episodes = _newest_first(episodes)
+            # Remember which show each episode came from for the subtitle.
+            self._episode_show_titles = {
+                id(ep): show_titles.get(self._feed_url_for_episode(ep), "")
+                for ep in self._current_episodes
+            }
+            self._queue_latest_button.setEnabled(False)
+            self._remove_feed_button.setEnabled(False)
+        else:
+            feed = self._feeds.get(feed_url)
+            if feed is None:
+                self._show_title_label.setText(feed_url)
+                self._show_info_label.setText("Loading feed...")
+                self._current_episodes = []
+                self._current_show_title = ""
+            else:
+                self._show_title_label.setText(feed.title or feed_url)
+                info = feed.author or ""
+                if feed.description:
+                    info = f"{info}\n{feed.description}" if info else feed.description
+                self._show_info_label.setText(info)
+                self._current_episodes = list(feed.episodes)
+                self._current_show_title = feed.title or feed_url
+            self._episode_show_titles = {}
+            self._queue_latest_button.setEnabled(True)
+            self._remove_feed_button.setEnabled(True)
+        self._render_episodes()
+
+    def _feed_url_for_episode(self, episode: Episode) -> str:
+        for url, feed in self._feeds.items():
+            if any(ep is episode for ep in feed.episodes):
+                return url
+        return ""
+
+    def _on_search_changed(self, _text: str) -> None:
+        self._render_episodes()
+
+    def _render_episodes(self) -> None:
+        query = self._search_input.text().strip().lower()
+        self._episode_list.clear()
+        for episode in self._current_episodes:
+            if query and query not in episode.title.lower():
+                continue
+            duration = _format_duration(episode.duration_seconds)
+            text = f"{episode.title} — {duration}" if duration else episode.title
+            item = QListWidgetItem(text)
+            item.setData(Qt.ItemDataRole.UserRole, episode)
+            self._episode_list.addItem(item)
+
+    def _on_episode_selected(self, _current, _previous) -> None:
+        # A new selection stops any playing preview.
+        self._stop_preview()
+
+    # ------------------------------------------------------------------
+    # Queueing
+    # ------------------------------------------------------------------
+    def _selected_episode(self) -> Optional[Episode]:
+        item = self._episode_list.currentItem()
+        if item is None:
+            return None
+        return item.data(Qt.ItemDataRole.UserRole)
+
+    def _on_queue_selected_clicked(self) -> None:
+        episode = self._selected_episode()
+        if episode is None:
+            self._set_status("Select an episode first")
+            return
+        show_title = self._current_show_title or self._episode_show_titles.get(
+            id(episode), ""
+        )
+        self.queue_requested.emit([_make_queue_item(episode, show_title)])
+        self._set_status(f"Queued: {episode.title}")
+
+    def _on_queue_latest_clicked(self) -> None:
+        if not self._current_episodes:
+            self._set_status("No episodes in this show yet")
+            return
+        latest = _newest_first(self._current_episodes)[:3]
+        items = [_make_queue_item(ep, self._current_show_title) for ep in latest]
+        self.queue_requested.emit(items)
+        self._set_status(f"Queued the latest {len(items)} episode(s)")
+
+    # ------------------------------------------------------------------
+    # Audio preview
+    # ------------------------------------------------------------------
+    def _on_preview_clicked(self) -> None:
+        if not _MULTIMEDIA:
+            return
+        if self._preview_player is not None:
+            self._stop_preview()
+            return
+        episode = self._selected_episode()
+        if episode is None or not episode.audio_url:
+            self._set_status("Select an episode with audio first")
+            return
+        self._preview_output = QAudioOutput()
+        self._preview_player = QMediaPlayer()
+        self._preview_player.setAudioOutput(self._preview_output)
+        self._preview_player.errorOccurred.connect(self._on_preview_error)
+        self._preview_player.setSource(QUrl(episode.audio_url))
+        self._preview_url = episode.audio_url
+        self._preview_player.play()
+        self._preview_button.setText("Stop preview")
+
+    def _on_preview_error(self, _error, error_string: str) -> None:
+        self._set_status(f"Preview failed: {error_string}")
+        self._stop_preview()
+
+    def _stop_preview(self) -> None:
+        if self._preview_player is not None:
+            self._preview_player.stop()
+            self._preview_player = None
+            self._preview_output = None
+        self._preview_url = ""
+        if hasattr(self, "_preview_button"):
+            self._preview_button.setText("Preview")
+
+    def hideEvent(self, event) -> None:
+        self._stop_preview()
+        super().hideEvent(event)
+
+    # ------------------------------------------------------------------
+    # Feed hydration (background thread)
+    # ------------------------------------------------------------------
+    def _start_hydration(self, feed_urls: list[str]) -> None:
+        if self._thread is not None and self._thread.isRunning():
+            # Never run two hydrations at once; the pending URLs will
+            # be picked up by the next init/add once this one finishes.
+            return
+        if not feed_urls:
+            return
+        self._worker = FeedHydrationWorker(feed_urls)
+        self._thread = QThread()
+        self._worker.moveToThread(self._thread)
+        self._thread.started.connect(self._worker.run)
+        self._worker.feed_loaded.connect(self._on_feed_loaded)
+        self._worker.feed_failed.connect(self._on_feed_failed)
+        self._worker.finished.connect(self._thread.quit)
+        self._thread.finished.connect(self._on_hydration_thread_finished)
+        self._thread.start()
+
+    def _on_feed_loaded(self, feed_url: str, feed: object) -> None:
+        if self.sender() is not self._worker:
+            return
+        if not isinstance(feed, PodcastFeed):
+            return
+        self._feeds[feed_url] = feed
+        self._refresh_show_list()
+        self._set_status(f"Loaded: {feed.title or feed_url}")
+
+    def _on_feed_failed(self, feed_url: str, error: str) -> None:
+        if self.sender() is not self._worker:
+            return
+        # A failed feed stays subscribed; it may load next time.
+        self._set_status(f"Could not load {feed_url}: {error}")
+        self._refresh_show_list()
+
+    def _on_hydration_thread_finished(self) -> None:
+        if self.sender() is not self._thread:
+            return
+        if self._thread is not None:
+            self._thread.deleteLater()
+        if self._worker is not None:
+            self._worker.deleteLater()
+        self._worker = None
+        self._thread = None
+
+    def stop_background_work(self) -> None:
+        self._stop_preview()
+        if self._thread is not None and self._thread.isRunning():
+            # Metadata-only, short-lived worker: terminate() with no
+            # wait()/disconnect(), exactly as BatchSetupDialog does.
+            self._thread.terminate()
+
+    # ------------------------------------------------------------------
+    # Status
+    # ------------------------------------------------------------------
+    def _set_status(self, message: str) -> None:
+        self._status_label.setText(message)
