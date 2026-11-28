@@ -1,11 +1,19 @@
-"""Main application window: file picker, model/language options, transcription, export."""
+"""Main application window: Scribe Studio tab shell (Transcribe / Podcasts /
+Up Next / Library), file picker, model/language options, transcription, export.
+
+The Transcribe tab is a two-state view: an Intake page (drop zone, URL,
+options, recent transcripts) and a Studio page (audio playback, transcript
+table with the speaker strip, export) -- switched automatically when a
+transcription starts or a saved transcript opens.
+"""
 from __future__ import annotations
 
 import re
+import uuid
 from pathlib import Path
 from typing import Optional
 
-from PySide6.QtCore import Qt, QSettings, QThread, QTimer
+from PySide6.QtCore import Qt, QSettings, QThread, QTimer, QUrl
 from PySide6.QtGui import QDragEnterEvent, QDropEvent, QIcon
 from PySide6.QtWidgets import (
     QCheckBox,
@@ -14,13 +22,26 @@ from PySide6.QtWidgets import (
     QHBoxLayout,
     QLabel,
     QLineEdit,
+    QListWidget,
+    QListWidgetItem,
     QMainWindow,
     QMessageBox,
     QProgressBar,
     QPushButton,
+    QSlider,
+    QStackedWidget,
+    QTabWidget,
     QVBoxLayout,
     QWidget,
 )
+
+try:
+    from PySide6.QtMultimedia import QAudioOutput, QMediaPlayer
+
+    _MULTIMEDIA = True
+except ImportError:  # QtMultimedia not installed: no audio playback/preview.
+    QAudioOutput = QMediaPlayer = None  # type: ignore[assignment]
+    _MULTIMEDIA = False
 
 from core import updater
 from core.diarization import verification_key
@@ -35,11 +56,14 @@ from core.engine import (
     is_url,
     url_fallback_name,
 )
+from core.library import list_library_entries, save_to_library, segments_from_entry
 from exporters import export_docx, export_srt, export_txt
 from ui.channel_manager_dialog import ChannelManagerDialog
 from ui.diarization_setup_wizard import DiarizationSetupWizard
+from ui.library_tab import LibraryTab
+from ui.podcasts_tab import PodcastsTab
 from ui.results_view import ResultsView
-from ui.speaker_rename_dialog import SpeakerRenameDialog
+from ui.up_next_tab import UpNextTab
 
 VIDEO_EXTENSIONS = (".mp4", ".mov", ".mkv", ".avi")
 AUTOSAVE_DIR = Path.home() / "Documents" / "TranscriberGUI Autosaves"
@@ -123,11 +147,18 @@ class MainWindow(QMainWindow):
         self._settings = QSettings("TranscriberGUI", "TranscriberGUI")
         self._channel_dialog: Optional[ChannelManagerDialog] = None
 
+        # Studio audio playback (local files only -- a URL source's audio
+        # lives in a temp dir that the worker cleans up). Created lazily.
+        self._player = None
+        self._player_audio = None
+
         # Batch state: set by _start_batch(), consumed as each item's
         # worker finishes/fails/cancels. None means "not running a batch"
         # -- every batch-aware handler below checks this first so the
         # normal single-video flow (the common case) stays completely
-        # unaffected when it's None.
+        # unaffected when it's None. (The Up Next tab is the queue UI now;
+        # _start_batch is kept for the old path but no longer invoked by
+        # the batch button -- see _open_batch_setup.)
         self._batch_queue: Optional[list[dict]] = None
         self._batch_index: int = 0
         self._batch_output_dir: Optional[Path] = None
@@ -176,14 +207,84 @@ class MainWindow(QMainWindow):
         # which stops that the same way.
         if self._channel_dialog is not None:
             self._channel_dialog.close()
+        # Same for the Up Next conversion queue and any podcast feed
+        # hydration in flight -- both own their threads the same way.
+        if self.up_next_tab.is_busy():
+            self.up_next_tab.stop()
+        self.podcasts_tab.stop_background_work()
+        self._stop_player()
         super().closeEvent(event)
 
     # ------------------------------------------------------------------
-    # UI construction
+    # UI construction: Scribe Studio tab shell
     # ------------------------------------------------------------------
     def _build_ui(self) -> None:
         central = QWidget()
-        layout = QVBoxLayout(central)
+        central_layout = QVBoxLayout(central)
+        self._tabs = QTabWidget()
+        central_layout.addWidget(self._tabs)
+
+        transcribe_tab = self._build_transcribe_tab()
+        self._tabs.addTab(transcribe_tab, "Transcribe")
+
+        self.podcasts_tab = PodcastsTab(self)
+        self.podcasts_tab.queue_requested.connect(self._on_podcast_queue_requested)
+        self._tabs.addTab(self.podcasts_tab, "Podcasts")
+
+        self.up_next_tab = UpNextTab(
+            self,
+            model_size=self.model_combo.currentData(),
+            language=LANGUAGES.get(self.language_combo.currentText()),
+            diarize=self.diarize_checkbox.isChecked(),
+        )
+        self.up_next_tab.queue_changed.connect(self._on_up_next_changed)
+        self._tabs.addTab(self.up_next_tab, "Up Next")
+
+        self.library_tab = LibraryTab(self)
+        self.library_tab.open_transcript_requested.connect(self._open_library_entry)
+        self._tabs.addTab(self.library_tab, "Library")
+
+        self.setCentralWidget(central)
+
+    def _build_transcribe_tab(self) -> QWidget:
+        """The Transcribe tab: a QStackedWidget (Intake / Studio) above the
+        shared Start / Cancel / progress / status row."""
+        tab = QWidget()
+        layout = QVBoxLayout(tab)
+
+        self._stack = QStackedWidget()
+        self._intake_page = self._build_intake_page()
+        self._studio_page = self._build_studio_page()
+        self._stack.addWidget(self._intake_page)
+        self._stack.addWidget(self._studio_page)
+        layout.addWidget(self._stack, stretch=1)
+
+        start_row = QHBoxLayout()
+        self.start_button = QPushButton("Start transcription")
+        self.start_button.setEnabled(False)
+        self.start_button.clicked.connect(self._start_transcription)
+        start_row.addWidget(self.start_button, stretch=1)
+
+        self.cancel_button = QPushButton("Cancel")
+        self.cancel_button.setVisible(False)
+        self.cancel_button.clicked.connect(self._cancel_transcription)
+        start_row.addWidget(self.cancel_button)
+        layout.addLayout(start_row)
+
+        self.progress_bar = QProgressBar()
+        self.progress_bar.setRange(0, 0)
+        self.progress_bar.setVisible(False)
+        layout.addWidget(self.progress_bar)
+
+        self.status_label = QLabel("")
+        layout.addWidget(self.status_label)
+
+        return tab
+
+    def _build_intake_page(self) -> QWidget:
+        """Page 0: drop zone, file/URL pickers, options, recent transcripts."""
+        page = QWidget()
+        layout = QVBoxLayout(page)
 
         self.drop_zone = DropZone(self._set_video_path)
         layout.addWidget(self.drop_zone)
@@ -290,27 +391,45 @@ class MainWindow(QMainWindow):
         self.diarize_panel.setVisible(False)
         self.diarize_checkbox.toggled.connect(self._on_diarize_toggled)
 
-        start_row = QHBoxLayout()
-        self.start_button = QPushButton("Start transcription")
-        self.start_button.setEnabled(False)
-        self.start_button.clicked.connect(self._start_transcription)
-        start_row.addWidget(self.start_button, stretch=1)
+        layout.addWidget(QLabel("Recent transcripts"))
+        self.recent_list = QListWidget()
+        self.recent_list.itemDoubleClicked.connect(self._on_recent_double_clicked)
+        layout.addWidget(self.recent_list, stretch=1)
+        self._refresh_recent_list()
 
-        self.cancel_button = QPushButton("Cancel")
-        self.cancel_button.setVisible(False)
-        self.cancel_button.clicked.connect(self._cancel_transcription)
-        start_row.addWidget(self.cancel_button)
-        layout.addLayout(start_row)
+        return page
 
-        self.progress_bar = QProgressBar()
-        self.progress_bar.setRange(0, 0)
-        self.progress_bar.setVisible(False)
-        layout.addWidget(self.progress_bar)
+    def _build_studio_page(self) -> QWidget:
+        """Page 1: title bar, audio playback, transcript table, export."""
+        page = QWidget()
+        layout = QVBoxLayout(page)
 
-        self.status_label = QLabel("")
-        layout.addWidget(self.status_label)
+        title_row = QHBoxLayout()
+        self._studio_title_label = QLabel("Transcript")
+        title_row.addWidget(self._studio_title_label, stretch=1)
+        new_button = QPushButton("New")
+        new_button.setToolTip("Back to the intake page to transcribe something else.")
+        new_button.clicked.connect(self._show_intake)
+        title_row.addWidget(new_button)
+        layout.addLayout(title_row)
+
+        playback_row = QHBoxLayout()
+        self._play_button = QPushButton("Play")
+        self._play_button.clicked.connect(self._on_play_pause_clicked)
+        playback_row.addWidget(self._play_button)
+        self._seek_slider = QSlider(Qt.Orientation.Horizontal)
+        self._seek_slider.setRange(0, 0)
+        self._seek_slider.sliderMoved.connect(self._on_seek_slider_moved)
+        playback_row.addWidget(self._seek_slider, stretch=1)
+        self._time_label = QLabel("0:00 / 0:00")
+        playback_row.addWidget(self._time_label)
+        layout.addLayout(playback_row)
+        if not _MULTIMEDIA:
+            self._play_button.setEnabled(False)
+            self._play_button.setToolTip("Audio playback needs QtMultimedia.")
 
         self.results_view = ResultsView()
+        self.results_view.timestamp_clicked.connect(self._on_results_timestamp_clicked)
         layout.addWidget(self.results_view, stretch=1)
 
         export_row = QHBoxLayout()
@@ -327,7 +446,153 @@ class MainWindow(QMainWindow):
             export_row.addWidget(button)
         layout.addLayout(export_row)
 
-        self.setCentralWidget(central)
+        return page
+
+    # ------------------------------------------------------------------
+    # Transcribe tab: Intake / Studio switching, Library, cross-tab wiring
+    # ------------------------------------------------------------------
+    def _show_studio(self) -> None:
+        self._stack.setCurrentWidget(self._studio_page)
+        self._refresh_play_button()
+
+    def _show_intake(self) -> None:
+        self._stop_player()
+        self._stack.setCurrentWidget(self._intake_page)
+        self._refresh_recent_list()
+
+    def _refresh_recent_list(self) -> None:
+        self.recent_list.clear()
+        for entry in list_library_entries()[:10]:
+            created = entry.get("created") or ""
+            label = f"{entry.get('title') or 'Transcript'} — {created[:10]}" if created else entry.get("title") or "Transcript"
+            item = QListWidgetItem(label)
+            item.setData(Qt.ItemDataRole.UserRole, entry)
+            self.recent_list.addItem(item)
+
+    def _on_recent_double_clicked(self, item: QListWidgetItem) -> None:
+        entry = item.data(Qt.ItemDataRole.UserRole)
+        if isinstance(entry, dict):
+            self._open_library_entry(entry)
+
+    def _open_library_entry(self, entry: dict) -> None:
+        """Load a saved transcript from the Library into the Studio."""
+        segments = segments_from_entry(entry)
+        self.results_view.set_segments(segments)
+        self._current_title = entry.get("title") or None
+        source = entry.get("source") or ""
+        # Playback only works for a local file that still exists.
+        self.video_path = source if source and not is_url(source) and Path(source).exists() else None
+        self._studio_title_label.setText(self._current_title or "Transcript")
+        self._refresh_play_button()
+        self._set_export_enabled(bool(segments))
+        self._show_studio()
+        self.status_label.setText(f"Opened {self._current_title or 'transcript'} from the Library.")
+
+    def _on_podcast_queue_requested(self, items) -> None:
+        # Episodes without an audio file (a feed entry with no enclosure)
+        # cannot be transcribed -- skip them instead of queueing a
+        # failure, and say so on the Up Next tab.
+        usable = [it for it in items if (it.get("audio_url_or_path") or "").strip()]
+        dropped = len(items) - len(usable)
+        if usable:
+            self.up_next_tab.add_items(usable)
+            self._tabs.setCurrentWidget(self.up_next_tab)
+        if dropped:
+            self.up_next_tab.status_label.setText(
+                f"{dropped} episode(s) have no audio file to transcribe and were skipped."
+            )
+
+    def _on_up_next_changed(self) -> None:
+        # A queue item finished (or was added/removed): the Library may
+        # have a new sidecar to show.
+        self.library_tab.refresh()
+        self._refresh_recent_list()
+
+    # ------------------------------------------------------------------
+    # Studio audio playback (local files only)
+    # ------------------------------------------------------------------
+    def _ensure_player(self):
+        if not _MULTIMEDIA:
+            return None
+        if self._player is None:
+            self._player = QMediaPlayer(self)
+            self._player_audio = QAudioOutput(self)
+            self._player.setAudioOutput(self._player_audio)
+            self._player.positionChanged.connect(self._on_player_position_changed)
+            self._player.durationChanged.connect(self._on_player_duration_changed)
+            self._player.playbackStateChanged.connect(self._on_player_state_changed)
+            self._player.errorOccurred.connect(self._on_player_error)
+        return self._player
+
+    def _refresh_play_button(self) -> None:
+        if not _MULTIMEDIA:
+            self._play_button.setEnabled(False)
+            self._play_button.setToolTip("Audio playback needs QtMultimedia.")
+            return
+        playable = bool(
+            self.video_path and not is_url(self.video_path) and Path(self.video_path).exists()
+        )
+        has_source = self._player is not None and not self._player.source().isEmpty()
+        self._play_button.setEnabled(playable or has_source)
+        self._play_button.setToolTip(
+            "" if (playable or has_source) else "Audio playback is only available for local video files."
+        )
+
+    def _stop_player(self) -> None:
+        if self._player is not None:
+            self._player.stop()
+
+    def _on_play_pause_clicked(self) -> None:
+        player = self._ensure_player()
+        if player is None:
+            return
+        if player.source().isEmpty():
+            if self.video_path and not is_url(self.video_path) and Path(self.video_path).exists():
+                player.setSource(QUrl.fromLocalFile(self.video_path))
+            else:
+                return
+        if player.playbackState() == QMediaPlayer.PlaybackState.PlayingState:
+            player.pause()
+        else:
+            player.play()
+
+    def _on_player_position_changed(self, position_ms: int) -> None:
+        self._seek_slider.blockSignals(True)
+        self._seek_slider.setValue(position_ms)
+        self._seek_slider.blockSignals(False)
+        duration = self._player.duration() if self._player is not None else 0
+        self._time_label.setText(f"{_format_hms(position_ms / 1000)} / {_format_hms(duration / 1000)}")
+
+    def _on_player_duration_changed(self, duration_ms: int) -> None:
+        self._seek_slider.setRange(0, duration_ms)
+        self._time_label.setText(f"0:00 / {_format_hms(duration_ms / 1000)}")
+
+    def _on_player_state_changed(self, _state) -> None:
+        if self._player is None:
+            return
+        playing = self._player.playbackState() == QMediaPlayer.PlaybackState.PlayingState
+        self._play_button.setText("Pause" if playing else "Play")
+
+    def _on_seek_slider_moved(self, value: int) -> None:
+        if self._player is not None:
+            self._player.setPosition(value)
+
+    def _on_results_timestamp_clicked(self, start_seconds: float) -> None:
+        """Clicking a transcript row seeks the player to that moment."""
+        player = self._ensure_player()
+        if player is None:
+            return
+        if player.source().isEmpty():
+            if self.video_path and not is_url(self.video_path) and Path(self.video_path).exists():
+                player.setSource(QUrl.fromLocalFile(self.video_path))
+            else:
+                return
+        player.setPosition(int(start_seconds * 1000))
+        if player.playbackState() != QMediaPlayer.PlaybackState.PlayingState:
+            player.play()
+
+    def _on_player_error(self, _error, error_string: str) -> None:
+        self.status_label.setText(f"Audio playback failed: {error_string}")
 
     # ------------------------------------------------------------------
     # File selection
@@ -353,6 +618,7 @@ class MainWindow(QMainWindow):
         self.video_path = path
         self.file_label.setText(path if is_url(path) else Path(path).name)
         self.start_button.setEnabled(True)
+        self._refresh_play_button()
 
     def _select_cookies_source(self, source: str) -> None:
         index = self.cookies_combo.findData(source)
@@ -415,14 +681,35 @@ class MainWindow(QMainWindow):
         self._channel_dialog.activateWindow()
 
     # ------------------------------------------------------------------
-    # Batch (multiple pasted URLs)
+    # Batch (multiple pasted URLs) -- now queued on the Up Next tab
     # ------------------------------------------------------------------
     def _open_batch_setup(self) -> None:
         from ui.batch_setup_dialog import BatchSetupDialog
 
         dialog = BatchSetupDialog(self)
         if dialog.exec() and dialog.queue:
-            self._start_batch(dialog.queue, dialog.output_dir, dialog.formats)
+            # The Up Next tab is the queue UI now: hand the confirmed
+            # queue there (same playlist expansion, title lookup, formats
+            # and output folder the dialog already collected) instead of
+            # running it through the old one-at-a-time main-window path.
+            queue_items = [
+                {
+                    "id": uuid.uuid4().hex,
+                    "source_type": "url",
+                    "title": item.get("title") or item["filename"],
+                    "subtitle": "",
+                    "audio_url_or_path": item["url"],
+                    "duration_seconds": None,
+                    "language": None,
+                    "diarize": False,
+                    "status": "queued",
+                    "transcript_path": None,
+                    "error": "",
+                }
+                for item in dialog.queue
+            ]
+            self.up_next_tab.add_items(queue_items, output_dir=dialog.output_dir, formats=dialog.formats)
+            self._tabs.setCurrentWidget(self.up_next_tab)
 
     def _start_batch(self, queue: list[dict], output_dir: Path, formats: Optional[list[str]] = None) -> None:
         if self._worker is not None:
@@ -555,6 +842,8 @@ class MainWindow(QMainWindow):
             )
             return
 
+        self._stop_player()
+        self._show_studio()
         self.results_view.clear()
         self._set_export_enabled(False)
         self.start_button.setEnabled(False)
@@ -563,6 +852,7 @@ class MainWindow(QMainWindow):
         self.progress_bar.setVisible(True)
         self.status_label.setText("Starting...")
         self._current_title = None
+        self._studio_title_label.setText("Transcribing...")
 
         language = LANGUAGES.get(self.language_combo.currentText())
 
@@ -626,6 +916,7 @@ class MainWindow(QMainWindow):
         if self.sender() is not self._worker:
             return
         self._current_title = title
+        self._studio_title_label.setText(title)
         AUTOSAVE_DIR.mkdir(parents=True, exist_ok=True)
         self._autosave_path = _unique_path(AUTOSAVE_DIR, _slugify(title), ".txt")
 
@@ -781,37 +1072,18 @@ class MainWindow(QMainWindow):
             self._export_current_batch_item(segments)
             self._set_export_enabled(bool(segments))
             return
-        self._maybe_rename_speakers(segments)
+        # Single transcription: save a Library sidecar so the transcript
+        # can be searched, reopened and re-exported later. Best-effort --
+        # a failed write must not take down the finish path.
+        title = self._current_title or _fallback_name(self.video_path or "transcript")
+        try:
+            save_to_library(title, segments, source=self.video_path or "")
+        except Exception:  # noqa: BLE001 - library is non-essential
+            pass
+        self.library_tab.refresh()
+        self._refresh_recent_list()
         self.status_label.setText(f"Done — {len(segments)} segments.")
         self._set_export_enabled(bool(segments))
-
-    def _maybe_rename_speakers(self, segments) -> None:
-        examples: dict[str, list[str]] = {}
-        for segment in segments:
-            if not segment.speaker:
-                continue
-            bucket = examples.setdefault(segment.speaker, [])
-            if len(bucket) < 2:
-                text = segment.text.strip()
-                bucket.append(text if len(text) <= 80 else text[:77] + "...")
-        if not examples:
-            return
-
-        dialog = SpeakerRenameDialog(examples, self)
-        accepted = dialog.exec()
-        if not accepted:
-            return  # Cancel: leave the original SPEAKER_NN labels as transcribed.
-
-        rename_map = dialog.rename_map()
-        for segment in segments:
-            if segment.speaker in rename_map:
-                segment.speaker = rename_map[segment.speaker]
-
-        if self._autosave_path is not None:
-            try:
-                export_txt(segments, str(self._autosave_path))
-            except OSError:
-                pass
 
     def _on_transcription_failed(self, message: str) -> None:
         if self.sender() is not self._worker:
@@ -870,6 +1142,8 @@ class MainWindow(QMainWindow):
     def _is_busy(self) -> bool:
         """Anything running that an update + restart would kill."""
         if self._worker is not None or self._batch_queue is not None:
+            return True
+        if self.up_next_tab.is_busy():
             return True
         return self._channel_dialog is not None and self._channel_dialog.is_busy()
 
