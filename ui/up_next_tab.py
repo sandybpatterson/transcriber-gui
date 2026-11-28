@@ -1,0 +1,589 @@
+""""Up Next" queue tab: a persistent list of videos/episodes/files to
+transcribe, run one at a time through QueueWorker on a background
+thread.
+
+Threading follows the repo's rules (see CLAUDE.md and MainWindow):
+signal handlers are real bound methods with a `self.sender() is
+self._worker` identity guard, and a stuck thread is never waited on or
+disconnected -- force-stop is terminate() plus a non-blocking poll.
+"""
+from __future__ import annotations
+
+import json
+import uuid
+from pathlib import Path
+from typing import Optional
+
+from PySide6.QtCore import QSettings, Qt, QThread, QTimer, QUrl, Signal
+from PySide6.QtGui import QDesktopServices
+from PySide6.QtWidgets import (
+    QCheckBox,
+    QComboBox,
+    QFileDialog,
+    QHBoxLayout,
+    QHeaderView,
+    QLabel,
+    QPushButton,
+    QTableWidget,
+    QTableWidgetItem,
+    QVBoxLayout,
+    QWidget,
+)
+
+from core.engine import LANGUAGES, MODEL_SIZE_LABELS, MODEL_SIZES
+from core.queue_worker import QueueWorker
+
+DEFAULT_OUTPUT_DIR = Path.home() / "Documents" / "Batch Transcripts"
+QUEUE_FILE = Path.home() / "Documents" / "TranscriberGUI Autosaves" / "up_next_queue.json"
+
+_TERMINAL_STATUSES = ("done", "skipped", "failed", "cancelled")
+
+
+def _format_duration(seconds) -> str:
+    """Seconds -> "1:23:45" / "12:34", or an em dash when unknown."""
+    if seconds is None or seconds < 0:
+        return "—"
+    total = int(seconds)
+    minutes, secs = divmod(total, 60)
+    hours, minutes = divmod(minutes, 60)
+    if hours:
+        return f"{hours:d}:{minutes:02d}:{secs:02d}"
+    return f"{minutes:d}:{secs:02d}"
+
+
+class UpNextTab(QWidget):
+    queue_changed = Signal()  # emitted after any add/remove/move/status change
+
+    def __init__(self, parent=None, model_size: str = "base", language=None, diarize: bool = False):
+        super().__init__(parent)
+        self._settings = QSettings("TranscriberGUI", "TranscriberGUI")
+        self._items: list[dict] = []
+        self._worker: Optional[QueueWorker] = None
+        self._thread: Optional[QThread] = None
+        self._output_dir = Path(self._settings.value("batch_output_dir", str(DEFAULT_OUTPUT_DIR), type=str))
+        self._formats: list[str] = [".txt"]
+
+        self._build_ui(model_size, language, diarize)
+        self._load_queue()
+        self._refresh_table()
+        self._update_buttons()
+
+    # ------------------------------------------------------------------
+    # UI
+    # ------------------------------------------------------------------
+    def _build_ui(self, model_size: str, language, diarize: bool) -> None:
+        layout = QVBoxLayout(self)
+
+        defaults_row = QHBoxLayout()
+        defaults_row.addWidget(QLabel("Model:"))
+        self.model_combo = QComboBox()
+        for size in MODEL_SIZES:
+            self.model_combo.addItem(MODEL_SIZE_LABELS.get(size, size), size)
+        self.model_combo.setCurrentIndex(
+            self.model_combo.findData(model_size) if self.model_combo.findData(model_size) >= 0
+            else self.model_combo.findData("base")
+        )
+        defaults_row.addWidget(self.model_combo)
+        defaults_row.addWidget(QLabel("Language:"))
+        self.language_combo = QComboBox()
+        for name in LANGUAGES:
+            self.language_combo.addItem(name)
+        language_name = next(
+            (name for name, code in LANGUAGES.items() if code == language), "Auto-detect"
+        )
+        self.language_combo.setCurrentText(language_name)
+        defaults_row.addWidget(self.language_combo)
+        self.diarize_check = QCheckBox("Identify speakers")
+        self.diarize_check.setChecked(bool(diarize))
+        defaults_row.addWidget(self.diarize_check)
+        defaults_row.addStretch(1)
+        layout.addLayout(defaults_row)
+
+        formats_row = QHBoxLayout()
+        formats_row.addWidget(QLabel("Save each transcript as:"))
+        self.format_txt = QCheckBox(".txt")
+        self.format_txt.setChecked(True)
+        self.format_srt = QCheckBox(".srt")
+        self.format_docx = QCheckBox(".docx")
+        for box in (self.format_txt, self.format_srt, self.format_docx):
+            formats_row.addWidget(box)
+        formats_row.addStretch(1)
+        layout.addLayout(formats_row)
+
+        output_row = QHBoxLayout()
+        output_row.addWidget(QLabel("Save transcripts to:"))
+        self.output_dir_label = QLabel(str(self._output_dir))
+        self.output_dir_label.setWordWrap(True)
+        output_row.addWidget(self.output_dir_label, stretch=1)
+        browse_button = QPushButton("Browse...")
+        browse_button.clicked.connect(self._browse_output_dir)
+        output_row.addWidget(browse_button)
+        layout.addLayout(output_row)
+
+        self.table = QTableWidget(0, 4)
+        self.table.setHorizontalHeaderLabels(["Title", "Source", "Length", "Status"])
+        self.table.horizontalHeader().setSectionResizeMode(0, QHeaderView.Stretch)
+        self.table.horizontalHeader().setSectionResizeMode(1, QHeaderView.Stretch)
+        self.table.horizontalHeader().setSectionResizeMode(2, QHeaderView.ResizeToContents)
+        self.table.horizontalHeader().setSectionResizeMode(3, QHeaderView.ResizeToContents)
+        self.table.itemSelectionChanged.connect(self._update_buttons)
+        layout.addWidget(self.table, stretch=1)
+
+        buttons_row = QHBoxLayout()
+        self.move_up_button = QPushButton("Move Up")
+        self.move_up_button.clicked.connect(self._on_move_up)
+        buttons_row.addWidget(self.move_up_button)
+        self.move_down_button = QPushButton("Move Down")
+        self.move_down_button.clicked.connect(self._on_move_down)
+        buttons_row.addWidget(self.move_down_button)
+        self.convert_button = QPushButton("Convert Queue")
+        self.convert_button.clicked.connect(self._on_convert_clicked)
+        buttons_row.addWidget(self.convert_button)
+        self.stop_button = QPushButton("Stop")
+        self.stop_button.clicked.connect(self.stop)
+        self.stop_button.setVisible(False)
+        buttons_row.addWidget(self.stop_button)
+        self.retry_button = QPushButton("Retry")
+        self.retry_button.clicked.connect(self._on_retry)
+        buttons_row.addWidget(self.retry_button)
+        self.clear_button = QPushButton("Clear Completed")
+        self.clear_button.clicked.connect(self._on_clear_completed)
+        buttons_row.addWidget(self.clear_button)
+        self.open_button = QPushButton("Open Transcript")
+        self.open_button.clicked.connect(self._on_open_transcript)
+        buttons_row.addWidget(self.open_button)
+        buttons_row.addStretch(1)
+        layout.addLayout(buttons_row)
+
+        self.status_label = QLabel("")
+        layout.addWidget(self.status_label)
+
+    # ------------------------------------------------------------------
+    # Public API
+    # ------------------------------------------------------------------
+    def add_items(self, items, output_dir=None, formats=None) -> None:
+        if output_dir is not None:
+            self.set_output_dir(output_dir)
+        if formats is not None:
+            self._formats = list(formats)
+            self._apply_formats_to_checkboxes()
+        for item in items:
+            copy = dict(item)
+            if not copy.get("id"):
+                copy["id"] = uuid.uuid4().hex
+            if copy.get("status") not in _TERMINAL_STATUSES:
+                copy["status"] = "queued"
+            copy.setdefault("transcript_path", None)
+            copy.setdefault("error", "")
+            copy.setdefault("title", "")
+            copy.setdefault("subtitle", "")
+            copy.setdefault("audio_url_or_path", "")
+            copy.setdefault("duration_seconds", None)
+            copy.setdefault("language", None)
+            copy.setdefault("diarize", False)
+            self._items.append(copy)
+        self._persist_queue()
+        self._refresh_table()
+        self._update_buttons()
+        self.queue_changed.emit()
+
+    def is_busy(self) -> bool:
+        return self._thread is not None and self._thread.isRunning()
+
+    def stop(self) -> None:
+        if self._worker is None or self._thread is None:
+            return
+        self.stop_button.setEnabled(False)
+        self.status_label.setText("Cancelling...")
+        self._worker.request_cancel()
+
+        # The worker checks for cancellation between pipeline steps, but
+        # it can also be stuck in a single blocking call that never
+        # reaches a checkpoint. Give it a couple of seconds to stop
+        # cleanly, then force it -- but only this specific run, in case
+        # a new one has since been started. (Mirrors
+        # MainWindow._cancel_transcription.)
+        watched_thread = self._thread
+        watched_worker = self._worker
+        QTimer.singleShot(
+            2500, lambda: self._force_stop_if_still_running(watched_thread, watched_worker)
+        )
+
+    def output_dir(self) -> Path:
+        return self._output_dir
+
+    def set_output_dir(self, path) -> None:
+        self._output_dir = Path(path)
+        self._settings.setValue("batch_output_dir", str(self._output_dir))
+        self.output_dir_label.setText(str(self._output_dir))
+
+    # ------------------------------------------------------------------
+    # Output folder / formats
+    # ------------------------------------------------------------------
+    def _browse_output_dir(self) -> None:
+        chosen = QFileDialog.getExistingDirectory(self, "Choose output folder", str(self._output_dir))
+        if chosen:
+            self.set_output_dir(chosen)
+
+    def _selected_formats(self) -> list[str]:
+        formats = []
+        for box, ext in (
+            (self.format_txt, ".txt"),
+            (self.format_srt, ".srt"),
+            (self.format_docx, ".docx"),
+        ):
+            if box.isChecked():
+                formats.append(ext)
+        return formats or [".txt"]
+
+    def _apply_formats_to_checkboxes(self) -> None:
+        for box, ext in (
+            (self.format_txt, ".txt"),
+            (self.format_srt, ".srt"),
+            (self.format_docx, ".docx"),
+        ):
+            box.setChecked(ext in self._formats)
+
+    def _current_model_size(self) -> str:
+        return self.model_combo.currentData() or "base"
+
+    def _current_language(self):
+        return LANGUAGES.get(self.language_combo.currentText())
+
+    # ------------------------------------------------------------------
+    # Persistence
+    # ------------------------------------------------------------------
+    def _persist_queue(self) -> None:
+        try:
+            QUEUE_FILE.parent.mkdir(parents=True, exist_ok=True)
+            QUEUE_FILE.write_text(json.dumps(self._items, indent=2), encoding="utf-8")
+        except OSError:
+            pass
+
+    def _load_queue(self) -> None:
+        try:
+            data = json.loads(QUEUE_FILE.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            return  # corrupt/missing file -> start empty
+        if isinstance(data, list):
+            self._items = [item for item in data if isinstance(item, dict) and item.get("id")]
+
+    # ------------------------------------------------------------------
+    # Table
+    # ------------------------------------------------------------------
+    def _refresh_table(self) -> None:
+        self.table.setRowCount(len(self._items))
+        for row, item in enumerate(self._items):
+            source = item.get("subtitle") or item.get("source_type") or ""
+            status = item.get("status") or "queued"
+            if status == "failed" and item.get("error"):
+                status = f"failed: {item['error']}"
+            for col, text in (
+                (0, item.get("title") or ""),
+                (1, source),
+                (2, _format_duration(item.get("duration_seconds"))),
+                (3, status),
+            ):
+                cell = QTableWidgetItem(text)
+                cell.setFlags(cell.flags() & ~Qt.ItemFlag.ItemIsEditable)
+                self.table.setItem(row, col, cell)
+
+    def _find_item(self, item_id: str) -> Optional[dict]:
+        for item in self._items:
+            if item.get("id") == item_id:
+                return item
+        return None
+
+    def _selected_item(self) -> Optional[dict]:
+        row = self.table.currentRow()
+        if 0 <= row < len(self._items):
+            return self._items[row]
+        return None
+
+    def _update_buttons(self) -> None:
+        busy = self.is_busy()
+        has_queued = any(item.get("status") == "queued" for item in self._items)
+        has_failed = any(item.get("status") in ("failed", "cancelled") for item in self._items)
+        has_completed = any(item.get("status") in ("done", "skipped") for item in self._items)
+        row = self.table.currentRow()
+        has_selection = 0 <= row < len(self._items)
+        self.convert_button.setEnabled(not busy and has_queued)
+        self.move_up_button.setEnabled(not busy and has_selection and row > 0)
+        self.move_down_button.setEnabled(not busy and has_selection and row < len(self._items) - 1)
+        self.stop_button.setVisible(busy)
+        self.stop_button.setEnabled(busy)
+        self.retry_button.setEnabled(not busy and has_failed)
+        self.clear_button.setEnabled(not busy and has_completed)
+        selected = self._selected_item()
+        self.open_button.setEnabled(
+            bool(selected) and selected.get("status") == "done"
+        )
+
+    # ------------------------------------------------------------------
+    # Queue controls
+    # ------------------------------------------------------------------
+    def _on_move_up(self) -> None:
+        row = self.table.currentRow()
+        if row <= 0 or row >= len(self._items):
+            return
+        self._items[row - 1], self._items[row] = self._items[row], self._items[row - 1]
+        self._persist_queue()
+        self._refresh_table()
+        self.table.setCurrentCell(row - 1, 0)
+        self._update_buttons()
+        self.queue_changed.emit()
+
+    def _on_move_down(self) -> None:
+        row = self.table.currentRow()
+        if row < 0 or row >= len(self._items) - 1:
+            return
+        self._items[row + 1], self._items[row] = self._items[row], self._items[row + 1]
+        self._persist_queue()
+        self._refresh_table()
+        self.table.setCurrentCell(row + 1, 0)
+        self._update_buttons()
+        self.queue_changed.emit()
+
+    def _on_retry(self) -> None:
+        changed = False
+        for item in self._items:
+            if item.get("status") in ("failed", "cancelled"):
+                item["status"] = "queued"
+                item["error"] = ""
+                changed = True
+        if changed:
+            self._persist_queue()
+            self._refresh_table()
+            self._update_buttons()
+            self.queue_changed.emit()
+
+    def _on_clear_completed(self) -> None:
+        before = len(self._items)
+        self._items = [item for item in self._items if item.get("status") not in ("done", "skipped")]
+        if len(self._items) != before:
+            self._persist_queue()
+            self._refresh_table()
+            self._update_buttons()
+            self.queue_changed.emit()
+
+    def _on_open_transcript(self) -> None:
+        item = self._selected_item()
+        if item is None:
+            return
+        path = item.get("transcript_path")
+        if path:
+            QDesktopServices.openUrl(QUrl.fromLocalFile(path))
+        else:
+            # No transcript file recorded -- show the folder instead.
+            QDesktopServices.openUrl(QUrl.fromLocalFile(str(self._output_dir)))
+
+    # ------------------------------------------------------------------
+    # Running the queue
+    # ------------------------------------------------------------------
+    def _on_convert_clicked(self) -> None:
+        if self.is_busy():
+            return
+        queued = [item for item in self._items if item.get("status") == "queued"]
+        if not queued:
+            self.status_label.setText("Nothing queued to convert.")
+            return
+
+        self._worker = QueueWorker(
+            queued,
+            output_dir=str(self._output_dir),
+            model_size=self._current_model_size(),
+            language=self._current_language(),
+            diarize=self.diarize_check.isChecked(),
+            formats=self._selected_formats(),
+        )
+        self._thread = QThread()
+        self._worker.moveToThread(self._thread)
+        worker = self._worker
+        thread = self._thread
+
+        # Real bound methods, not closures -- a bare closure has no
+        # attached QObject for Qt to inspect, so Qt can't queue it to the
+        # GUI thread and the handler would run on the worker thread
+        # instead (a real, previously-shipped crash). Every handler also
+        # checks self.sender() against the current worker, so a late
+        # signal from an abandoned worker is inert.
+        thread.started.connect(worker.run)
+        worker.log.connect(self._on_worker_log)
+        worker.item_started.connect(self._on_item_started)
+        worker.item_progress.connect(self._on_item_progress)
+        worker.item_finished.connect(self._on_item_finished)
+        worker.item_failed.connect(self._on_item_failed)
+        worker.item_skipped.connect(self._on_item_skipped)
+        worker.finished.connect(self._on_queue_finished)
+        worker.cancelled.connect(self._on_queue_cancelled)
+        # These only tell the worker's own thread to quit -- harmless
+        # even if stale, and bound to this specific thread regardless.
+        worker.finished.connect(thread.quit)
+        worker.cancelled.connect(thread.quit)
+        thread.finished.connect(self._cleanup_thread)
+
+        self.status_label.setText(f"Converting {len(queued)} item(s)...")
+        self._update_buttons()
+        thread.start()
+
+    # ------------------------------------------------------------------
+    # Worker signal handlers (all run on the GUI thread; each guards
+    # against a late signal from an abandoned worker first)
+    # ------------------------------------------------------------------
+    def _on_worker_log(self, message: str) -> None:
+        if self.sender() is not self._worker:
+            return
+        self.status_label.setText(message)
+
+    def _on_item_started(self, item_id: str) -> None:
+        if self.sender() is not self._worker:
+            return
+        item = self._find_item(item_id)
+        if item is None:
+            return
+        item["status"] = "running"
+        self._refresh_table()
+        self._update_buttons()
+        self._persist_queue()
+        self.queue_changed.emit()
+
+    def _on_item_progress(self, item_id: str, message: str) -> None:
+        if self.sender() is not self._worker:
+            return
+        self.status_label.setText(message)
+
+    def _on_item_finished(self, item_id: str, transcript_path: str, segments) -> None:
+        if self.sender() is not self._worker:
+            return
+        item = self._find_item(item_id)
+        if item is None:
+            return
+        item["status"] = "done"
+        item["transcript_path"] = transcript_path
+        item["error"] = ""
+        # Library sidecar: best-effort -- a missing/failed library module
+        # must never take down the queue update.
+        try:
+            from core.library import save_to_library
+
+            save_to_library(
+                item.get("title") or "",
+                segments,
+                source=item.get("audio_url_or_path") or "",
+            )
+        except Exception:  # noqa: BLE001 - sidecar is non-essential
+            pass
+        self._persist_queue()
+        self._refresh_table()
+        self._update_buttons()
+        self.queue_changed.emit()
+
+    def _on_item_failed(self, item_id: str, error: str) -> None:
+        if self.sender() is not self._worker:
+            return
+        item = self._find_item(item_id)
+        if item is None:
+            return
+        item["status"] = "failed"
+        item["error"] = error
+        self._persist_queue()
+        self._refresh_table()
+        self._update_buttons()
+        self.queue_changed.emit()
+
+    def _on_item_skipped(self, item_id: str) -> None:
+        if self.sender() is not self._worker:
+            return
+        item = self._find_item(item_id)
+        if item is None:
+            return
+        item["status"] = "skipped"
+        self._persist_queue()
+        self._refresh_table()
+        self._update_buttons()
+        self.queue_changed.emit()
+
+    def _on_queue_finished(self) -> None:
+        if self.sender() is not self._worker:
+            return
+        self._show_summary()
+
+    def _on_queue_cancelled(self) -> None:
+        if self.sender() is not self._worker:
+            return
+        self.status_label.setText("Cancelled.")
+        self._persist_queue()
+        self._refresh_table()
+        self._update_buttons()
+        self.queue_changed.emit()
+
+    def _show_summary(self) -> None:
+        done = sum(1 for item in self._items if item.get("status") == "done")
+        skipped = sum(1 for item in self._items if item.get("status") == "skipped")
+        failed = sum(1 for item in self._items if item.get("status") == "failed")
+        self.status_label.setText(f"Up Next complete: {done} done, {skipped} skipped, {failed} failed.")
+        self._persist_queue()
+        self._refresh_table()
+        self._update_buttons()
+        self.queue_changed.emit()
+
+    # ------------------------------------------------------------------
+    # Thread cleanup (mirrors MainWindow: never wait() or disconnect())
+    # ------------------------------------------------------------------
+    def _cleanup_thread(self) -> None:
+        if self.sender() is not self._thread:
+            return
+        self._detach_thread(delete=True)
+        self._update_buttons()
+
+    def _detach_thread(self, delete: bool) -> None:
+        self.stop_button.setVisible(False)
+        self.stop_button.setEnabled(True)
+        # Only delete the Qt objects once we know the thread actually
+        # stopped -- deleting a QThread that is still executing is
+        # undefined behavior. If it never stopped, drop the Python
+        # references and let it leak rather than risk a crash or a hang.
+        if delete:
+            if self._worker is not None:
+                self._worker.deleteLater()
+            if self._thread is not None:
+                self._thread.deleteLater()
+        self._worker = None
+        self._thread = None
+
+    def _force_stop_if_still_running(self, watched_thread: QThread, watched_worker: QueueWorker) -> None:
+        if self._thread is not watched_thread or not watched_thread.isRunning():
+            return
+
+        # terminate() asks the OS to kill the thread, but a thread with
+        # no cancellation point may never actually respond to it, and
+        # QThread.wait() is not reliably bounded by its own timeout
+        # either -- measured directly, wait(1000) can simply never
+        # return. So this never blocks the GUI thread waiting for
+        # confirmation: terminate(), detach right away, and let a
+        # non-blocking poll finish the cleanup later if the OS thread
+        # ever actually dies. No disconnect() here either: it carries
+        # the exact same blocking risk as wait().
+        watched_thread.terminate()
+        self.status_label.setText(
+            "Cancelled — the background task could not be confirmed stopped "
+            "and may still be finishing silently. Safe to start another one."
+        )
+        self._detach_thread(delete=False)
+        self._update_buttons()
+        self._poll_for_stale_thread_cleanup(watched_thread, watched_worker, attempts_left=30)
+
+    def _poll_for_stale_thread_cleanup(self, thread: QThread, worker: QueueWorker, attempts_left: int) -> None:
+        """Best-effort deferred cleanup for a thread abandoned by force-stop.
+
+        Never blocks: only ever polls isRunning(), which is safe, unlike wait().
+        """
+        if not thread.isRunning():
+            thread.deleteLater()
+            worker.deleteLater()
+            return
+        if attempts_left <= 0:
+            return  # Never died. Leaked for the life of the process; nothing more we can safely do.
+        QTimer.singleShot(
+            1000, lambda: self._poll_for_stale_thread_cleanup(thread, worker, attempts_left - 1)
+        )
