@@ -1,0 +1,251 @@
+"""Background worker that transcribes a queue of items one at a time.
+
+Mirrors ChannelCheckWorker's cooperative-cancellation design (see
+core/channel_processor.py): the worker only ever emits signals, never
+touches widgets, and stops at checkpoints when request_cancel() is
+called. One bad item fails on its own and the queue carries on; only a
+user cancel stops the whole queue.
+"""
+from __future__ import annotations
+
+import logging
+import os
+import re
+import tempfile
+from pathlib import Path
+from typing import Optional
+
+from PySide6.QtCore import QObject, Signal
+
+from core.captions import fetch_captions
+from core.engine import (
+    FALLBACK_MODEL_SIZE,
+    USE_YOUTUBE_CAPTIONS,
+    TranscriptionCancelled,
+    download_audio,
+    extract_audio,
+    is_url,
+    transcribe_audio,
+)
+from exporters import export_docx, export_srt, export_txt
+
+logger = logging.getLogger(__name__)
+
+_FORMAT_EXPORTERS = {
+    ".txt": export_txt,
+    ".srt": export_srt,
+    ".docx": export_docx,
+}
+
+
+def _unique_path(directory: Path, stem: str, suffix: str) -> Path:
+    candidate = directory / f"{stem}{suffix}"
+    n = 2
+    while candidate.exists():
+        candidate = directory / f"{stem} ({n}){suffix}"
+        n += 1
+    return candidate
+
+
+def _slugify(name: str) -> str:
+    slug = re.sub(r"[^A-Za-z0-9._-]+", "_", name).strip("_")
+    return slug[:80] or "transcript"
+
+
+class QueueWorker(QObject):
+    log = Signal(str)
+    item_started = Signal(str)  # item id
+    item_progress = Signal(str, str)  # item id, message
+    item_finished = Signal(str, str, object)  # item id, transcript_path (first saved file), segments list
+    item_failed = Signal(str, str)  # item id, error message
+    item_skipped = Signal(str)  # item id
+    finished = Signal()  # whole queue done (all items terminal)
+    cancelled = Signal()
+
+    def __init__(
+        self,
+        items,
+        output_dir,
+        model_size: str = "base",
+        language: Optional[str] = None,
+        diarize: bool = False,
+        hf_token: Optional[str] = None,
+        formats=None,
+    ):
+        super().__init__()
+        # Work on copies; never mutate the caller's dicts in place.
+        self.items = [dict(item) for item in items]
+        self.output_dir = Path(output_dir)
+        self.model_size = model_size
+        self.language = language
+        self.diarize = diarize
+        self.hf_token = hf_token
+        self.formats = list(formats) if formats else [".txt"]
+        self._cancel_requested = False
+
+    def request_cancel(self) -> None:
+        self._cancel_requested = True
+
+    def _check_cancelled(self) -> None:
+        if self._cancel_requested:
+            raise TranscriptionCancelled()
+
+    def run(self) -> None:
+        logger.info("Queue starting: %d item(s), model=%s, diarize=%s", len(self.items), self.model_size, self.diarize)
+        try:
+            self.output_dir.mkdir(parents=True, exist_ok=True)
+            for item in self.items:
+                if item.get("status") != "queued":
+                    continue
+                self._check_cancelled()
+                item_id = item["id"]
+                self.item_started.emit(item_id)
+                item["status"] = "running"
+                self.log.emit(f"Processing: {item.get('title') or item_id}")
+                try:
+                    result = self._process_one(item)
+                    if result is None:
+                        # Skip-existing: item_skipped already emitted.
+                        continue
+                    transcript_path, segments = result
+                    item["status"] = "done"
+                    item["transcript_path"] = transcript_path
+                    item["error"] = ""
+                    self.item_finished.emit(item_id, transcript_path, segments)
+                except TranscriptionCancelled:
+                    raise
+                except Exception as exc:  # noqa: BLE001 - one bad item must not stop the queue
+                    logger.exception("Failed processing queue item %s", item_id)
+                    item["status"] = "failed"
+                    item["error"] = str(exc)
+                    self.item_failed.emit(item_id, str(exc))
+            self.log.emit("Queue complete.")
+            self.finished.emit()
+        except TranscriptionCancelled:
+            logger.info("Queue cancelled by user")
+            self.cancelled.emit()
+        except Exception as exc:  # noqa: BLE001 - never crash the thread silently
+            logger.exception("Queue failed")
+            self.log.emit(f"Queue failed: {exc}")
+            self.finished.emit()
+
+    def _process_one(self, item: dict) -> Optional[tuple[str, list]]:
+        """Transcribes one item and saves it. Returns (transcript_path,
+        segments), or None when the item was skipped (already transcribed)."""
+        item_id = item["id"]
+        title = item.get("title") or "transcript"
+        stem = _slugify(title)
+
+        # Skip-existing: every chosen format already on disk means there
+        # is nothing to do for this item -- do NOT re-transcribe.
+        if all((self.output_dir / f"{stem}{ext}").exists() for ext in self.formats):
+            self.log.emit(f"  Already transcribed, skipping: {title}")
+            item["status"] = "skipped"
+            item["transcript_path"] = str(self.output_dir / f"{stem}{self.formats[0]}")
+            self.item_skipped.emit(item_id)
+            return None
+
+        source = item.get("audio_url_or_path") or ""
+        source_type = item.get("source_type") or ("url" if is_url(source) else "file")
+        effective_language = item.get("language") if item.get("language") is not None else self.language
+        effective_diarize = item.get("diarize") if item.get("diarize") is not None else self.diarize
+
+        def progress(message: str) -> None:
+            self.item_progress.emit(item_id, message)
+
+        segments = None
+        effective_model_size = self.model_size
+        if (
+            self.model_size == USE_YOUTUBE_CAPTIONS
+            and source_type in ("url", "episode")
+            and is_url(source)
+            and not effective_diarize
+        ):
+            progress("Checking for existing captions...")
+            caption_segments = fetch_captions(source, language=effective_language)
+            self._check_cancelled()
+            if caption_segments:
+                logger.info("Using %d caption segment(s) instead of transcribing", len(caption_segments))
+                segments = caption_segments
+                progress("Done (used the video's existing captions).")
+            else:
+                progress("No captions found -- transcribing instead.")
+                effective_model_size = FALLBACK_MODEL_SIZE
+        elif self.model_size == USE_YOUTUBE_CAPTIONS and effective_diarize:
+            # Captions carry no speaker info -- this combination always
+            # needs real audio regardless of the captions preference.
+            progress("Speaker identification needs real audio -- transcribing instead of using captions.")
+            effective_model_size = FALLBACK_MODEL_SIZE
+        elif self.model_size == USE_YOUTUBE_CAPTIONS and not is_url(source):
+            progress("Captions aren't available for local files -- transcribing instead.")
+            effective_model_size = FALLBACK_MODEL_SIZE
+
+        if segments is None:
+            if source_type == "file":
+                progress("Extracting audio...")
+                audio_path = extract_audio(source)
+                extracted_audio_path = audio_path
+                download_dir = None
+            else:
+                progress("Downloading audio...")
+                download_dir = tempfile.TemporaryDirectory(prefix="transcribergui_queue_")
+                extracted_audio_path = None
+                audio_path = download_audio(
+                    source,
+                    output_dir=download_dir.name,
+                    on_progress=progress,
+                    check_cancelled=self._check_cancelled,
+                )
+            try:
+                self._check_cancelled()
+                progress("Transcribing...")
+                segments = transcribe_audio(
+                    audio_path,
+                    model_size=effective_model_size,
+                    language=effective_language,
+                    on_progress=progress,
+                )
+                self._check_cancelled()
+
+                if effective_diarize:
+                    # Checked here, before starting, so the failure is
+                    # immediate and explains itself instead of leaving
+                    # the run looking hung on a gated-model download.
+                    if not (self.hf_token or os.environ.get("HF_TOKEN")):
+                        raise RuntimeError(
+                            "Speaker identification needs a free Hugging Face token. "
+                            "Add one in the main window and try again."
+                        )
+                    progress("Identifying speakers...")
+                    from core.diarization import assign_speakers, diarize_audio
+
+                    speaker_segments = diarize_audio(audio_path, hf_token=self.hf_token, on_progress=progress)
+                    segments = assign_speakers(segments, speaker_segments)
+                    self._check_cancelled()
+            finally:
+                if download_dir is not None:
+                    download_dir.cleanup()
+                if extracted_audio_path is not None:
+                    # This WAV is a byproduct with no further use once
+                    # transcribed -- clean it up rather than leaving it
+                    # next to the source file forever.
+                    try:
+                        os.remove(extracted_audio_path)
+                    except OSError:
+                        pass
+
+        return self._save_segments(item, stem, segments)
+
+    def _save_segments(self, item: dict, stem: str, segments) -> tuple[str, list]:
+        self.output_dir.mkdir(parents=True, exist_ok=True)
+        first_saved: Optional[str] = None
+        for ext in self.formats:
+            exporter = _FORMAT_EXPORTERS.get(ext)
+            if exporter is None:
+                raise ValueError(f"Unsupported transcript format: {ext}")
+            out_path = _unique_path(self.output_dir, stem, ext)
+            exporter(segments, str(out_path))
+            self.log.emit(f"  Saved: {out_path}")
+            if first_saved is None:
+                first_saved = str(out_path)
+        return first_saved, segments
