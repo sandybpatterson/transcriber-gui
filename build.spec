@@ -1,5 +1,26 @@
 # -*- mode: python ; coding: utf-8 -*-
-"""PyInstaller build config for TranscriberGUI -> single Windows .exe."""
+"""PyInstaller build config for TranscriberGUI -> Windows .exe (one-folder bundle).
+
+Build it on a Windows machine (PyInstaller doesn't cross-compile), or let the
+GitHub Actions workflow (.github/workflows/build-exe.yml) build it on every
+push to main:
+    pip install pyinstaller && pyinstaller build.spec
+The bundle lands in dist/TranscriberGUI/ -- double-click TranscriberGUI.exe
+inside it. Zip that folder to share it.
+
+Notes:
+- Analysis follows the static imports from main.py, so the redesign modules
+  (ui/dark_style, ui/podcasts_tab, ui/up_next_tab, ui/library_tab,
+  core/podcasts, core/library, core/queue_worker) are collected automatically.
+  faster_whisper and pyannote.audio stay in hiddenimports because they are
+  only ever imported lazily / dynamically.
+- The app icon is bundled as data (main.py already looks for assets/icon.ico).
+- The bundle is BIG (torch comes in with pyannote.audio for diarization) --
+  expect roughly 1-2 GB unpacked. That is the price of offline diarization.
+- Check for updates (core/updater.py) is a git-pull mechanism and does NOT
+  apply to this build -- there is no git repo inside the bundle. Exe users
+  update by downloading a fresh build.
+"""
 
 block_cipher = None
 
@@ -7,7 +28,7 @@ a = Analysis(
     ["main.py"],
     pathex=[],
     binaries=[],
-    datas=[],
+    datas=[("assets/icon.ico", "assets")],
     hiddenimports=[
         "faster_whisper",
         "pyannote.audio",
