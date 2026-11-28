@@ -77,13 +77,15 @@ here, not the second. If picking this up again, running a real transcription
 against a real short video is the highest-value next check.
 
 ### What's not done
-- **No `.exe` exists yet.** Nobody has run PyInstaller. Also: this can only
-  be built to a real Windows `.exe` *on a Windows machine* — PyInstaller
-  doesn't cross-compile, and this project has so far only ever been
-  developed in a Linux sandbox. `build.spec` is written and untested.
-- No CI, no automated test suite (the tests described above were one-off
-  manual verification scripts in a scratch directory, not checked into the
-  repo — nothing to run automatically, nothing wired up).
+- **No `.exe` has been run yet.** The build is now automated: `.github/workflows/build-exe.yml`
+  builds it on a Windows runner on every push to main (artifact under Actions) and attaches the zip
+  to a GitHub Release on `v*` tags. `build.spec` is updated (icon bundled) but the first CI build
+  has not run yet, so the exe itself is still unproven -- the first real check is launching it on a
+  clean Windows machine with no Python installed. PyInstaller doesn't cross-compile, so the build
+  can only ever run on Windows (locally: `pip install pyinstaller && pyinstaller build.spec`).
+- No automated test suite (the tests described above were one-off manual verification scripts in a
+  scratch directory, not checked into the repo -- nothing to run automatically, nothing wired up).
+  The exe workflow does a `py_compile` syntax check before building.
 - No app icon, no code signing.
 
 ---
@@ -174,10 +176,9 @@ confirmed working.
 1. **Get a real model downloaded and transcribing on a machine with normal
    internet access** — the biggest untested gap. Confirm actual Whisper
    output looks right on real speech, not just mocked segments.
-2. **Build the `.exe` on an actual Windows machine** — `pip install
-   pyinstaller && pyinstaller build.spec`, confirm it launches, confirm
-   ffmpeg auto-fetch works from a clean machine with no prior Python
-   environment.
+2. **Confirm the CI-built `.exe` launches on a clean Windows machine** — no Python installed,
+   double-click `TranscriberGUI.exe` inside the unzipped folder, confirm ffmpeg auto-fetch works and
+   a short transcription runs. (The workflow now builds it; this is the first-run check.)
 3. Only after both of those: consider a UI polish pass (the layout works
    but has never been refined against real usage — e.g., the empty results
    table takes up a lot of vertical space before any transcript exists).
@@ -198,6 +199,23 @@ that file changed, then relaunches Scribe and closes the old window.
 - Workflow: every change is committed and pushed to
   `sandybpatterson/transcriber-gui`, so other copies can pick it up.
 - The window title shows the running commit, e.g. `Scribe (fcb2553)`.
+
+---
+
+## Windows .exe build (added November 2026)
+
+- No `.exe` existed before this: the app ran from source (`python main.py` in a venv). Now
+  `.github/workflows/build-exe.yml` builds it on a Windows runner on every push to main and uploads
+  `TranscriberGUI-windows.zip` as an artifact (90-day retention); pushing a `v*` tag also attaches
+  the zip to a GitHub Release on that tag. Download, unzip, double-click `TranscriberGUI.exe` --
+  no Python needed. `build.spec` bundles the app icon and notes the size caveat (torch comes in
+  with pyannote.audio, so the unpacked bundle is roughly 1-2 GB).
+- Check for updates (git pull) does NOT apply to the exe build -- there is no git repo inside the
+  bundle, so the update check errors out and the user downloads a fresh build instead. Do not
+  "fix" the updater to work in the exe without a design for replacing a running frozen app.
+- Still unproven: the first CI build has not run yet, and no exe has ever been launched. First
+  real check is on a clean Windows machine with no Python: launch, transcribe a short video,
+  confirm ffmpeg auto-fetch works.
 
 ---
 
