@@ -225,4 +225,69 @@ and walking away:
   not launched there -- first real check should be a small batch on the
   Windows PC.
 
+## Scribe Studio redesign (added November 2026)
+
+Four tabs replace the single vertical window, plus a global dark stylesheet.
+The Transcribe tab is a QStackedWidget: Page 0 Intake (DropZone, URL input,
+model/language/diarization row, Recent Transcripts list) and Page 1 Studio
+(title bar, QMediaPlayer + QAudioOutput playback bar, inline speaker strip,
+search bar, ResultsView table, .txt/.srt/.docx export). It switches to Studio
+when transcription begins or a saved transcript opens; the "New" button goes
+back to Intake. Playback is local-files-only -- a URL source's audio lives in
+a temp dir the worker cleans up, so the play button is disabled for URLs
+(with a tooltip saying so); QtMultimedia import is guarded, so a missing
+QtMultimedia just disables playback/preview instead of crashing startup.
+
+- `ui/dark_style.py` -- the palette (canvas #0B0F17, panels #111827, hairline
+  #1E293B, input wells #0B0F17 / #334155 borders, text #F1F5F9, muted #94A3B8,
+  accent #2563EB), applied by `app.setStyleSheet(...)` in `main.py`.
+- `ui/results_view.py` -- `rename_speaker(old, new)` updates `self._segments`
+  and refreshes column 1; a speaker-button strip above the table filters on
+  single-click and opens an inline rename prompt on double-click. This
+  REPLACES the post-transcription SpeakerRenameDialog prompt -- the dialog
+  file stays in the repo but MainWindow no longer calls it.
+- `core/podcasts.py` -- stdlib-only import + RSS/Atom parsing:
+  `parse_podcast_import_file` (OPML/XML, JSON, .txt/.csv URL extraction,
+  deduped), `fetch_rss_feed` (User-Agent "ScribePodcastClient/1.0"),
+  `parse_duration` (HH:MM:SS / MM:SS / seconds to integer seconds).
+  Episodes with no enclosure get `audio_url == ""`; MainWindow filters
+  those out of a queue request instead of queueing a failure.
+- `ui/podcasts_tab.py` -- Import File... + Add RSS URL, feeds hydrated in a
+  background FeedHydrationWorker, QSplitter with show list / episode detail,
+  audio preview, "+ Up Next" per episode and "Queue Latest 3".
+  `queue_requested` emits queue-item dicts; `stop_background_work()` stops
+  hydration (MainWindow calls it on close).
+- `core/queue_worker.py` + `ui/up_next_tab.py` -- the conversion queue. Items
+  persist in `AUTOSAVE_DIR / "up_next_queue.json"`. QueueWorker is sequential,
+  mirrors channel_processor.py cancellation (cooperative `request_cancel`,
+  no `wait()`/`disconnect()`), captions-first with FALLBACK_MODEL_SIZE
+  fallback, skip-existing when all chosen formats are already saved, and
+  emits `item_finished(id, transcript_path, segments)` so the tab can write
+  the library sidecar. The Up Next tab REPLACES the batch dialog as the queue
+  UI -- the batch dialog still collects URLs/titles/formats, but
+  `_open_batch_setup` converts its queue to queue-item dicts and hands them
+  to `up_next_tab.add_items()`; the old `_start_batch` machinery stays in
+  main_window.py dormant (do not delete it in this pass).
+- `core/library.py` + `ui/library_tab.py` -- every completed transcript is
+  saved as a JSON sidecar in `AUTOSAVE_DIR / "library"` (metadata + segments)
+  by `save_to_library(title, segments, source=...)`; the Library tab is a
+  searchable table with Open, .txt, .srt, .docx, Delete. MainWindow writes a
+  sidecar on single-transcription finish and on queue-item finish (via the
+  Up Next tab's guarded lazy import); `open_transcript_requested` opens the
+  entry in the Studio.
+- Threading rules from above apply unchanged to the new QueueWorker and
+  podcast hydration thread: handlers are real bound methods with
+  `self.sender() is self._worker` identity guards; force-stop is
+  `terminate()` + non-blocking poll, never `wait()` / `disconnect()`.
+- Verified headless: py_compile + stub-Qt import on every new/changed file;
+  podcasts.py pure functions tested live (46 checks: RSS 2.0/Atom, OPML,
+  JSON, text, malformed XML, local http.server fetch); library round-trip
+  (20 checks: save/list/load/segments/delete, corrupt JSON skipped);
+  queue-worker logic tested with stubbed transcribe/download (5-item queue:
+  skipped/done/failed/done/done, caller dicts unmutated). The GUI itself was
+  never launched here (no PySide6 on that VM) -- first real check is a small
+  run on the Windows PC via Check for updates: transcribe one short local
+  video, check the four tabs, dark mode, speaker rename, podcast import,
+  Up Next queue, Library open/re-export.
+
 *Last updated: September 2026*
