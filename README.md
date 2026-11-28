@@ -40,6 +40,17 @@ said what.
   document)
 - Optional speaker diarization (checkbox) to label speakers in the output
 
+## Download the .exe (no Python needed)
+
+Every push to `main` builds a Windows `.exe` automatically. Grab the latest
+`TranscriberGUI-windows.zip` under **Actions** → the newest run → **Artifacts**
+(a tagged release like `v1.2.3` also has the same zip attached on the
+[Releases](../../releases) page). Unzip it and double-click
+`TranscriberGUI.exe` inside the `TranscriberGUI` folder. The download is big
+(roughly 1–2 GB unpacked) because offline speaker diarization needs PyTorch.
+The exe copy can't do Check for updates — just download a fresh build when a
+new version lands.
+
 ## Setup
 
 Requires Python 3.11+.
@@ -68,7 +79,8 @@ pip install pyinstaller
 pyinstaller build.spec
 ```
 
-The finished executable lands in `dist/TranscriberGUI/`.
+The finished executable lands in `dist/TranscriberGUI/`. The same build runs
+automatically on GitHub Actions for every push to `main` (see above).
 
 ## Project layout
 
