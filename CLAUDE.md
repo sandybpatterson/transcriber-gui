@@ -214,6 +214,26 @@ that file changed, then relaunches Scribe and closes the old window.
 
 ---
 
+## Log sending (added November 2026)
+
+The app writes `app.log` to `%APPDATA%\TranscriberGUI\` (`core/app_logging.py`,
+rotating, 2 MB x 3 backups). With a GitHub token pasted once into the
+"Send logs to GitHub" row on the Transcribe tab (`core/log_sender.py`), the
+app uploads `app.log` to `logs/<UTC stamp>/app.log` in this repo:
+- On close (MainWindow.closeEvent), on an uncaught exception (the excepthook
+  in app_logging, best-effort, 10 s timeout), and on "Send logs now".
+- The exe has no git, so it uses the GitHub Contents API. The token needs
+  Contents read/write on this repo only; it lives in QSettings on the user's
+  PC, is never baked into the download, never printed, never logged.
+- The repo is public, so uploaded logs are publicly readable (same trade-off
+  as AFSD's public logs repo); app.log contains the user's Windows username
+  in file paths.
+- Each send goes to a fresh timestamped folder, so no SHA lookup is needed
+  and sends never overwrite each other. A failed send never raises and never
+  blocks closing or crashing for long.
+
+---
+
 ## Windows .exe build (added November 2026)
 
 - No `.exe` existed before this: the app ran from source (`python main.py` in a venv). Now
