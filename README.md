@@ -52,6 +52,13 @@ From v1.0.1 on, the exe updates itself: **Check for updates** in the app
 downloads the newest release and installs it when you restart. (v1.0.0
 predates that, so a v1.0.0 copy needs one manual download first.)
 
+If something goes wrong, the app can send its log to this repo: paste a
+GitHub token (Contents read/write on this repo only) into the "Send logs to
+GitHub" row on the Transcribe tab, and it uploads `app.log` whenever the app
+closes or crashes, or when you press "Send logs now". The log itself lives at
+`%APPDATA%\TranscriberGUI\app.log`. The repo is public, so sent logs are
+publicly readable.
+
 ## Setup
 
 Requires Python 3.11+.
