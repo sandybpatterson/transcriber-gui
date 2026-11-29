@@ -30,13 +30,21 @@ Notes:
 block_cipher = None
 
 import os
+from PyInstaller.utils.hooks import collect_data_files
 
 a = Analysis(
     ["main.py"],
     pathex=[],
     binaries=[],
     datas=[("assets/icon.ico", "assets")]
-    + ([("version.json", ".")] if os.path.exists("version.json") else []),
+    + ([("version.json", ".")] if os.path.exists("version.json") else [])
+    # faster-whisper ships a data file the transcriber needs at runtime:
+    # assets/silero_vad_v6.onnx (the VAD model, loaded when vad_filter=True
+    # in engine.py). hiddenimports only pulls in the Python code -- without
+    # this, the frozen app downloads the model fine, starts transcribing,
+    # then dies with NoSuchFile when VAD initialises. That is exactly what
+    # happened on the first real queue run (Nov 29, 2026).
+    + collect_data_files("faster_whisper"),
     hiddenimports=[
         "faster_whisper",
         "pyannote.audio",
