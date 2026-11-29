@@ -17,18 +17,26 @@ Notes:
 - The app icon is bundled as data (main.py already looks for assets/icon.ico).
 - The bundle is BIG (torch comes in with pyannote.audio for diarization) --
   expect roughly 1-2 GB unpacked. That is the price of offline diarization.
-- Check for updates (core/updater.py) is a git-pull mechanism and does NOT
-  apply to this build -- there is no git repo inside the bundle. Exe users
-  update by downloading a fresh build.
+- Check for updates (core/updater.py) works in this build too, by a
+  different route than the git pull source installs use: it downloads the
+  newest release zip, stages it next to the app, and swaps the folders
+  over with a batch script after the app quits (Windows locks the
+  running exe, so the app can never overwrite itself). The bundle
+  carries a version.json stamp (written by the CI workflow) so the app
+  knows what it is; a local build without version.json reports its
+  version as unknown and is always offered the newest release.
 """
 
 block_cipher = None
+
+import os
 
 a = Analysis(
     ["main.py"],
     pathex=[],
     binaries=[],
-    datas=[("assets/icon.ico", "assets")],
+    datas=[("assets/icon.ico", "assets")]
+    + ([("version.json", ".")] if os.path.exists("version.json") else []),
     hiddenimports=[
         "faster_whisper",
         "pyannote.audio",
