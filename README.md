@@ -59,6 +59,17 @@ closes or crashes, or when you press "Send logs now". The log itself lives at
 `%APPDATA%\TranscriberGUI\app.log`. The repo is public, so sent logs are
 publicly readable.
 
+## Small download (setup file, recommended if the .exe is too big)
+
+Download the source zip (under 1 MB), unzip it, and double-click
+`Install TranscriberGUI.bat`. It checks for what the app needs and installs
+only what is missing: Python 3.11+ (it uses a good one already on your PC,
+or downloads 3.12.8 into the app folder if you don't have one), the app's
+libraries into a private `.venv` folder, and — only if you say yes —
+speaker identification (pyannote + torch, about 2 GB). It asks before
+making a desktop shortcut, then starts the app. Re-running it is safe: it
+skips anything already installed.
+
 ## Setup
 
 Requires Python 3.11+.
