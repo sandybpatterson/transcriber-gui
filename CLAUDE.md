@@ -364,6 +364,220 @@ QtMultimedia just disables playback/preview instead of crashing startup.
 
 ---
 
+## Approved follow-ups (November 29, 2026) — prework for Claude
+
+The owner approved items 1, 2, 5, 6, 7 from the second idea list (2026-11-29).
+Each one below is pre-investigated: the exact code locations, what happens
+today, and a concrete change. Implement one at a time; each is independent
+except where noted. Nothing here is built yet.
+
+### 1. Show the voice-model download progress
+
+Problem: the first run downloads the voice model with nothing on screen —
+the owner's own log showed a full minute of downloading before anything
+happened. The only progress is buried in the log file.
+
+- Today: `core/engine.py` `transcribe_audio()` constructs
+  `WhisperModel(model_size, ...)` with no progress hook; the Hugging Face
+  download happens inside that constructor. `on_progress` already exists
+  and already reaches the status label on both paths (single:
+  TranscriptionWorker.progress to the main-window status; queue:
+  item_progress to the Up Next status label) — the `_LogForwardingHandler`
+  in the same function already forwards faster-whisper INFO logs that way.
+- Change: inside `transcribe_audio`, BEFORE `WhisperModel(...)`,
+  pre-fetch with `from huggingface_hub import snapshot_download`
+  (huggingface_hub ships with faster-whisper, so no new dependency), repo
+  `f"Systran/faster-whisper-{model_size}"`. `model_size` is already
+  resolved by the callers — the captions fallback happens before the call,
+  so it is always a real size (MODEL_SIZES = tiny/base/small/medium/
+  large-v3-turbo). Pass a tiny `tqdm_class` whose `update(n)` calls
+  `on_progress(f"Downloading voice model... {pct}%")`, throttled to when
+  the percent changes. snapshot_download uses the same HF cache the
+  constructor reads, so a pre-fetched model is found locally and NOT
+  re-downloaded — verify this with the tiny model in a scratch test before
+  pushing. If the model is already cached, snapshot_download returns
+  without downloading; emit nothing in that case (no spurious "100%"
+  flash — only report when update() is actually called with n > 0).
+  Failures raise as today and are caught by the existing callers (item
+  failed / error popup) — do not swallow them. HF_HUB_DOWNLOAD_TIMEOUT=30
+  is already set in the same function; the pre-download inherits it.
+- Verify: delete the cached model for one size, transcribe a short clip,
+  watch the status label count up; a second run shows no download message.
+
+### 2. Keep partial transcripts when a long transcription fails
+
+Problem: segments are only saved at the end, so a 3-hour file that fails
+at 2 hours means starting over from zero.
+
+- Today: `transcribe_audio()` already accepts `on_segment` and calls it
+  per yielded segment (the generator is lazy — see the comment at the
+  transcribe call). The single path already wires it
+  (TranscriptionWorker.run defines on_segment, emitting segment_ready, so
+  the Studio shows segments live). The queue path does NOT pass it:
+  `core/queue_worker.py` `_process_one()` calls `transcribe_audio(...,
+  on_progress=progress)` with no on_segment, and `_save_segments()` writes
+  final files only on success.
+- Change (queue path first — that is where a 3-hour loss happens): in
+  `_process_one`, pass an `on_segment` that appends one line per segment
+  to `output_dir / f"{stem}.partial.txt"` (stem is already computed in
+  `_process_one`). Line format must match export_txt exactly:
+  `f"[{seg.speaker}] {seg.text}" if seg.speaker else seg.text` (see
+  exporters.py export_txt). Keep one open handle per item or append per
+  segment — either is fine; flush per segment so a crash keeps what was
+  done. On success, `_save_segments` writes the final files and deletes
+  the partial. On failure AND on cancellation, keep the partial — it is
+  still useful — and set `item["partial_path"] = str(partial_path)`; the
+  queue persists items to JSON via `_persist_queue`, so a string path
+  survives a restart. In the tab, `_on_item_finished` deletes the partial
+  if it exists; `_on_open_transcript` may open the partial when no
+  transcript_path exists (optional). Single path: same helper in
+  TranscriptionWorker's existing on_segment — write the partial next to
+  the autosave (AUTOSAVE_BASE in core/library.py) instead of output_dir,
+  since the single path has no output dir yet.
+- Scope limit, say it plainly: this keeps what was done; it is NOT a true
+  resume. faster-whisper cannot resume mid-file, and a retry still
+  transcribes from the start — the user just keeps the completed portion
+  as a file. Do not build resume.
+- Caveat: the up-front VAD + language-detection phase runs over the whole
+  file before the first segment (see the comment in transcribe_audio), so
+  checkpointing cannot help a failure there — only the transcription
+  phase.
+- Verify: transcribe a long file, stop it midway (or force an error),
+  confirm the .partial.txt holds the completed lines and the item records
+  its path.
+
+### 5. Pause the queue
+
+Problem: only Stop exists, and Stop strands the running item (review
+issue 8).
+
+- Today: `core/queue_worker.py` QueueWorker has `_cancel_requested` +
+  `request_cancel()` + `_check_cancelled()` (raises
+  TranscriptionCancelled); `run()` checks between items and at checkpoints
+  inside `_process_one`. `ui/up_next_tab.py` `stop()` calls
+  request_cancel, then force-stops after 2.5 s; `_on_convert_clicked`
+  builds a fresh worker from "queued" items only; `_on_retry` resets
+  "failed"/"cancelled" to "queued" ("running" is NOT reset — that is the
+  stranded-item bug); `_update_buttons` shows Stop only while busy
+  (`is_busy()`).
+- Change: worker — add `_pause_requested = False` plus
+  `request_pause()` / `request_resume()`; in `run()`'s item loop, after
+  `_check_cancelled()` and before each item,
+  `while self._pause_requested and not self._cancel_requested:
+  QThread.msleep(200)`; add a `paused = Signal()` next to the existing
+  signals and emit it on entry so the tab can update the label, and log
+  "Paused" on resume. Pause takes effect BETWEEN items only —
+  transcription itself is a blocking call and cannot pause mid-item;
+  document that in the button tooltip / status text. Tab — add a "Pause"
+  button next to Stop in the buttons row (same visibility rule as Stop:
+  visible only while busy — see _update_buttons); pressing it calls
+  `worker.request_pause()` and swaps its own text to "Resume"; pressing
+  Resume calls `request_resume()`. While paused the status label says
+  "Paused — press Resume to continue." Stop must still work while paused
+  (the wait loop checks _cancel_requested first). Do NOT reuse
+  request_cancel for pause. Do NOT create a new thread or worker — the
+  same worker just waits.
+- Also fix the stranded item in the same change (same area): the worker
+  works on COPIES of the items, so setting status on the worker's copy
+  does nothing for persistence — the fix belongs in the TAB: in
+  `_on_queue_cancelled`, before `_persist_queue()`, reset any item still
+  "running" to "cancelled". Then Retry picks it up.
+- Verify: queue 2 items, pause during the first — the first finishes, the
+  second does not start, label says Paused; Resume starts it; Stop while
+  paused ends the queue and the item shows "cancelled", not "running".
+
+### 6. Check all podcast feeds for new episodes
+
+Problem: feeds only load when you click each show. There is no "check all
+my shows" button.
+
+- Today: subscriptions live in QSettings key "podcast_feeds"
+  (`_SETTINGS_KEY`, ui/podcasts_tab.py:41), loaded into `self._feed_urls`;
+  loaded feeds in `self._feeds: dict[str, PodcastFeed]`. On launch the tab
+  hydrates all saved feeds. `_start_hydration(feed_urls)` refuses to run
+  while a hydration thread is running (returns silently — a refresh
+  pressed mid-hydration is dropped). `_on_feed_loaded` stores the feed,
+  calls `_refresh_show_list()`, sets status "Loaded: {title}".
+  `_on_feed_failed` sets a status line only. There is NO stored per-feed
+  episode list — episodes come from the feed objects themselves.
+- Change: add a "Check for new episodes" button beside Import File / Add
+  RSS URL. On click, if a hydration is already running, do nothing
+  (disable the button while `self._thread is not None and
+  self._thread.isRunning()` — the same condition as the guard). Before
+  starting, snapshot the current episode identity per feed:
+  `{url: {episode audio URL (or guid) for each episode} for url, feed in
+  self._feeds.items()}` — check core/podcasts.py PodcastFeed fields first
+  for the stable id; audio URL is the safest. Call
+  `_start_hydration(self._feed_urls)` (all saved feeds, same as launch).
+  In `_on_feed_loaded`, diff the new episode set against the snapshot and
+  collect `new_counts[feed.title] = len(new_ids)`. In
+  `_on_hydration_thread_finished` — compute the summary BEFORE the
+  existing lines that clear `self._worker` / `self._thread` — set the
+  status to e.g. "3 new in X, 1 new in Y" (or "No new episodes" / "2 feeds
+  failed to load"), listing only feeds with new episodes or failures.
+- Ordering warning: build this AFTER (or together with) review issue 7,
+  the OPML freeze — `_refresh_show_list()` runs on EVERY feed load today,
+  so refreshing 20 feeds rebuilds the whole episode list 20 times on the
+  GUI thread. The refresh must rebuild the list once at the end, or only
+  when the selected show gains episodes.
+- Verify: subscribe to a feed, note the count, point at a feed with a new
+  episode (or edit a test feed), press the button, confirm the summary
+  names the feed and the count.
+
+### 7. Keep downloaded audio so a retry does not re-download it
+
+Problem: the queue deletes the downloaded audio when an item finishes or
+fails, so retrying a failed 3-hour podcast downloads all 3 hours again.
+
+- Today: `core/queue_worker.py` `_process_one()` downloads URL audio
+  into `tempfile.TemporaryDirectory(prefix="transcribergui_queue_")` and
+  calls `download_dir.cleanup()` in the finally — success or fail, the
+  audio is gone. `core/engine.py` `download_audio()` (line 229) uses
+  yt-dlp with outtmpl `%(id)s.%(ext)s` in the given output dir, so the
+  file is named by video ID. Local files are unaffected (extract_audio's
+  WAV byproduct is also deleted, but the source file still exists — out of
+  scope).
+- Change: replace the TemporaryDirectory with a persistent cache dir
+  `AUTOSAVE_BASE / "audio-cache"` (AUTOSAVE_BASE is in
+  core/library.py:18 — `~/Documents/TranscriberGUI Autosaves`; do NOT
+  invent a new location). Pass the cache dir as download_audio's
+  output_dir. Before downloading, VERIFY with a scratch test whether
+  yt-dlp already skips an existing file (download the same short URL
+  twice into the same dir and confirm the second run does not re-fetch) —
+  do not assert this from memory. If it skips, the cache works with no
+  other change. If it does not skip, guard in _process_one:
+  `ydl.extract_info(url, download=False)` to get the video id, glob the
+  cache dir for `f"{id}.*"` and reuse a non-empty match, else download.
+  Remove the `download_dir.cleanup()` call for the cache path (keep it
+  only if the temp dir is still used anywhere). Recording the cached path
+  on the item is optional; if recorded, always check existence before
+  reuse — a later cache clear may remove it.
+- Cache policy (pick one, say which): delete cached files older than 30
+  days at queue start, OR cap the cache at ~5 GB by deleting oldest
+  first. Either is fine; skipping the policy is not — a dozen 3-hour
+  podcast audios is several GB, and the user must not discover that by
+  running out of disk.
+- Side benefit (note it, do not build it here): a kept audio file is also
+  what review item 3 needs (playback for URL transcripts in the Studio) —
+  this change unblocks that one.
+- Verify: queue a URL item, let it fail (or stop it), press Retry,
+  confirm the second run does not re-download (watch the log: no
+  "Downloading audio... %" lines, or check the file's mtime is unchanged).
+
+### What to preserve while building these
+
+- Threading guards: real bound methods + `sender()` identity checks on
+  every worker signal (the pattern that fixed a real shipped crash). New
+  signals (paused) follow the same pattern.
+- Never `QThread.wait()` or `disconnect()` on a possibly-stuck thread
+  (repo rule); the pause wait loop must keep checking `_cancel_requested`
+  so Stop still works.
+- The queue worker only emits signals, never touches widgets.
+- One item at a time: implement, push, and verify each item separately;
+  do not batch all five into one push.
+
+---
+
 ## UI flow review (November 29, 2026)
 
 Muse reviewed the whole UI flow twice at the owner's ask ("the flow, the
@@ -526,84 +740,3 @@ below), which is why the log had no traceback.
 - The diarization wizard verifies before claiming "ready": the setup state
   only flips to verified after the token actually passes a real access
   check against the required repos.
-
----
-
-## Deep-pass fixes applied (November 29, 2026)
-
-All 10 of the deep-pass issues above (7–16) are fixed and verified --
-each against a real, isolated repro, not just read and reasoned about:
-
-- **#7 (the OPML freeze)**: confirmed the actual mechanism -- clearing and
-  rebuilding the show list recreates every `QListWidgetItem`, including
-  the current one, so reselecting "All Episodes" at the same row still
-  fires `currentRowChanged` every time, and that rebuild called
-  `_feed_url_for_episode()` (a full scan of every feed) once per episode.
-  Fixed by building the episode-to-show-title map directly while already
-  iterating each feed, plus a 500-episode render cap. Verified with a
-  synthetic 60-feed/40-episode timing test: 204x faster, identical output
-  (74ms -> 0.36ms per rebuild; ~4.5s -> ~22ms across a full OPML import).
-- **#8 (stuck "running" item)**: `_on_queue_cancelled` now resets any
-  item still "running" back to "cancelled" so Retry and Clear Completed
-  can reach it. Verified live.
-- **#9 (vanishing edits)**: added `ResultsView.segments_changed` and
-  `core.library.overwrite_library_entry` (writes to the same sidecar
-  path, preserves the original `created` timestamp); MainWindow saves on
-  every edit while a Library entry is open. Verified: signal fires on a
-  real table edit, and the overwrite reuses the same file rather than
-  creating a new one.
-- **#10 (URL paste leaves Start disabled)**: the URL box now accepts
-  itself the moment the text looks like a valid URL, instead of requiring
-  Enter or "Use URL". Verified live.
-- **#11 (one bad batch line blocks everything)**: invalid lines are now
-  skipped (with a warning naming them) instead of aborting the whole
-  lookup.
-- **#12 (failed feed stuck "Loading feed..." forever)** and **#13 (bad
-  URL saved before it loads)**: redesigned together, since they share the
-  same subscribe/hydrate lifecycle. A feed is now "unconfirmed" until its
-  first successful load -- only then does it get written to QSettings; a
-  brand-new URL that fails is dropped entirely rather than kept around
-  failing on every future launch. An *existing* confirmed feed that fails
-  still stays subscribed (unchanged, intentionally), but now shows its
-  real error with a Retry button instead of "Loading feed..." forever.
-  Verified end to end with a local HTTP server: failing-then-removed for
-  a new subscription, and failing-then-error-shown-then-Retry-recovers for
-  an existing one.
-- **#14 (OPML prefers homepage over feed)**: `parse_opml_text` now always
-  prefers `xmlUrl` over a plain `url` attribute, regardless of which one
-  the file lists first. Verified with a synthetic OPML with the attributes
-  in both orders.
-- **#15 (declining restart loses the update)**: `_refresh_update_button`
-  now checks for a staged update on every refresh (including its own
-  1-second timer, and at startup) and shows "Restart to install update"
-  persistently until it's actually installed or superseded, instead of
-  resetting to "Check for updates" the moment the dialog closes. Clicking
-  it while staged installs directly rather than re-checking GitHub.
-  Verified live with a faked staged update.
-- **#16 (no real finish summary)**: Up Next now shows `BatchSummaryDialog`
-  when a queue finishes, mapped from its own item shape. While fixing
-  this, also closed the adjacent "also found" issue where both the status
-  line and (now) the dialog counted every `"done"`/`"failed"` item ever
-  left in the list rather than just the run that just finished --
-  `_last_run_ids` scopes both to the Convert press that actually produced
-  them. Retry re-queues and re-converts; since the worker's `finished`
-  signal reaches this handler *before* `thread.quit()`, `is_busy()` can
-  still read `True` for a beat right after a run ends, so retry waits
-  (non-blocking, no `wait()`) for that to clear rather than silently
-  no-op. Verified end to end with a real queue (one item succeeds, one
-  fails, retry re-runs just the failure, confirmed with both an
-  event-pumping and a worst-case non-pumping dialog stub).
-
-**Still open, not touched this pass:** the first-pass items (1-6: the
-Transcribe/Up Next settings duplication, the queue needing a second
-press, "Convert Queue" vs "Start transcription" naming, three places to
-reopen a transcript, podcast import having no summary, the logs token
-row's placement) and the remaining "also found" one-liners (the failed-
-single-transcription popup stranding the user on "New", batch title
-lookup overwriting a hand edit, a lone `.xml` feed misrouted to the OPML
-parser, Library buttons being clickable with nothing selected, no
-percent/item-count during a running queue, "Watch YouTube Channels"
-reading as automatic when it isn't, and the pre-1970 episode date crash
-on Windows). These lean more toward product/design judgment calls than
-confirmed bugs with one clear fix, which is why they were left for the
-owner to weigh in on rather than guessed at.
