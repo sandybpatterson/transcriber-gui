@@ -361,3 +361,168 @@ QtMultimedia just disables playback/preview instead of crashing startup.
   Up Next queue, Library open/re-export.
 
 *Last updated: September 2026*
+
+---
+
+## UI flow review (November 29, 2026)
+
+Muse reviewed the whole UI flow twice at the owner's ask ("the flow, the
+function — just think about it", then "think longer on it even more"). First
+pass by Muse, deep pass by a coordinator + 3 readers over the code. Nothing
+below is built yet — these are notes for whoever picks them up. Headline
+first: the OPML "crash" the owner hit is a FREEZE, not a crash (issue 7
+below), which is why the log had no traceback.
+
+### First pass (6)
+
+1. **Two copies of the same settings.** The Transcribe tab and the Up Next
+   tab each have their own model, language and speakers settings, and they
+   do not match. Set a large model on one, the queue still runs on the
+   other's defaults. Fix: one shared set of settings, or have Up Next read
+   the Transcribe tab's values.
+2. **Queues need a second press.** Videos or podcast episodes land on the
+   Up Next tab, the app jumps you there, and then nothing happens until
+   "Convert Queue" is pressed. It looks stalled when it is just waiting.
+   Fix: start converting automatically once items are queued, or make the
+   queue button the same action as Start.
+3. **"Convert Queue" vs "Start transcription."** Same job, different words
+   in different places. Fix: one verb everywhere.
+4. **Three ways to open an old transcript.** Recent list, Library tab, and
+   Open Transcript on Up Next, in three different places — and the Studio
+   hides behind a switch with only a "New" button back. Fix: one obvious
+   place to reopen transcripts.
+5. **Podcast import gives no summary.** Feeds just start loading in the
+   background. If one is bad you only get a status line. Fix: after an
+   import, say which feeds loaded and which failed.
+6. **The logs token row is in the wrong place.** It sits in the middle of
+   the working tab, between the speakers setup and recent transcripts.
+   Setup items like that belong together, out of the way of the work.
+
+### Deep pass (ranked, verified against the code)
+
+7. **Adding a big OPML freezes the app — the crash the owner hit.**
+   `ui/podcasts_tab.py` `_on_feed_loaded` / `_refresh_show_list` /
+   `_on_show_selected`. Every feed that loads calls `_refresh_show_list()`,
+   which clears the show list, re-selects "All Episodes", and rebuilds the
+   whole episode list — sorting every episode from every loaded feed, then
+   scanning all feeds per episode to find its show (work that grows with
+   the square of the episode count), all on the GUI thread. With dozens of
+   shows that is minutes of frozen UI, no error, nothing in the log.
+   Fix: only rebuild the episode list when the selected show actually
+   gains episodes; look each episode's show up from a title map built once
+   per feed load; cap how many episodes "All Episodes" renders at once.
+   Confidence: medium — a small OPML would not trigger it; confirm by how
+   many feeds are in the owner's OPML and whether the log's "Loaded:" lines
+   stop mid-way.
+8. **Stopping a queue strands one video as "running" forever.**
+   `ui/up_next_tab.py` `_on_queue_cancelled`; `core/queue_worker.py` `run`
+   (sets the item to "running" and never resets it on cancel). Press Stop
+   mid-video: the queue says "Cancelled" but that video stays "running"
+   forever, even after closing and reopening. Convert only runs "queued",
+   Retry only resets "failed"/"cancelled", Clear Completed only removes
+   "done"/"skipped" — no way to move it or remove it. Fix: on cancel, set
+   the running item back to "cancelled" and save it. Confidence: high.
+9. **Edits to a reopened transcript silently vanish.**
+   `ui/results_view.py` `_on_item_changed` / `rename_speaker`;
+   `ui/main_window.py` `_open_library_entry`. Reopen an old transcript
+   from the Library, fix a speaker name or text in the Studio, go back or
+   open another — edits are gone; the Library copy still has the old text.
+   No Save button, no unsaved-changes warning. `save_to_library` is only
+   called when a transcription finishes, never after an edit. Fix: save
+   Studio edits back to the Library entry automatically, or add a Save
+   button + warn before leaving with unsaved edits.
+10. **Pasting a URL leaves Start greyed out.** `ui/main_window.py`
+    `_set_video_path` (Start is only enabled here; the URL box has no
+    text-changed handler, only `returnPressed`). Paste a YouTube URL and
+    "Start transcription" stays greyed out — nothing says you must also
+    click "Use URL" or press Enter. Fix: enable Start when the URL box
+    holds a valid-looking URL, or auto-accept the URL when Start is pressed.
+11. **One bad URL line blocks the whole batch.**
+    `ui/batch_setup_dialog.py` `_start_lookup` (warns and returns on any
+    invalid line, aborting the whole lookup). One typo'd line among ten
+    pasted URLs blocks the batch; Start just repeats the "Not all valid
+    URLs" warning. Fix: skip the invalid lines (saying which were skipped)
+    and run the valid ones.
+12. **A failed feed shows "Loading feed…" forever, with no retry.**
+    `ui/podcasts_tab.py` `_on_show_selected` / `_on_feed_failed`;
+    `_start_hydration` silently drops URLs when a load is already running.
+    Click a feed that failed (or one never attempted) and the detail pane
+    says "Loading feed…" forever. No error shown, no Retry button; the only
+    error was a status line the next message overwrote. Fix: remember the
+    failure per feed; show the error in the detail pane with a Retry button
+    for just that feed.
+13. **A bad RSS URL is saved before it ever loads — then fails every
+    launch.** `ui/podcasts_tab.py` `_on_add_rss_clicked` / `_subscribe`
+    (appends and saves to QSettings before hydration runs). Paste a URL,
+    the app says "Subscribed to …", seconds later a load error replaces
+    it — but the bad URL is already saved and fails on every launch until
+    removed by hand. Fix: don't save the URL until its first load succeeds.
+14. **OPML subscribes to the show's homepage instead of its feed.**
+    `core/podcasts.py` `parse_opml_text` (takes whichever of `url`/`xmlUrl`
+    comes first in the file's attributes, instead of preferring `xmlUrl`).
+    Some shows never appear: the app quietly subscribes to the homepage,
+    which then fails as "not a feed". Verified by running the parser.
+    Fix: always prefer the `xmlUrl` attribute.
+15. **Declining "Restart now to install?" loses the update with no
+    reminder.** `ui/main_window.py` `_on_release_checked` (a "No" only sets
+    a status line) and `_refresh_update_button` (always resets the button
+    text to "Check for updates"). The downloaded update sits hidden until
+    he happens to check again; closing the app normally never installs it.
+    Fix: while an update is staged, keep the button saying "Restart to
+    install update" (checked on startup too) until it is installed or
+    discarded.
+16. **A finished queue ends with one status line — the real summary never
+    shows.** `ui/up_next_tab.py` `_show_summary`; `ui/main_window.py`
+    `_show_batch_summary` / `BatchSummaryDialog` (only reachable from the
+    old in-window batch path — `_start_batch` is dead for new batches).
+    The batch finishes on Up Next: one status line ("8 done, 0 skipped, 2
+    failed"), no popup, no Open-output-folder button; the only sign of
+    failure is a raw error in the Status column. Fix: show the
+    BatchSummaryDialog when the Up Next queue finishes.
+
+### Also found (one line each)
+
+- A failed single transcription shows a raw technical error popup and
+  "Failed." — and strands him on the Studio page, where the only way back
+  is a button called "New" (`_on_transcription_failed`).
+- The batch title lookup silently overwrites a file name he hand-edited
+  while titles were still loading (`_on_title_found`).
+- A single feed saved as a `.xml` file gets "No feed URLs found" even
+  though it's a good feed — the importer sends every `.xml` to the OPML
+  parser (`parse_podcast_import_file`).
+- Library Open/Export/Delete are always clickable with nothing selected
+  and silently do nothing.
+- While a queue runs, the only progress is one overwriting status line —
+  no percent, no "item 2 of 5" — and the finish summary counts every "done"
+  item ever left in the list, not just this run.
+- "Watch YouTube Channels" sounds automatic but nothing ever happens on
+  its own — checks are manual only, and channel transcripts never reach
+  the Library, only a plain .txt in a channel folder.
+- A pre-1970 episode date (old-time-radio archives) can break the Podcasts
+  tab — `_pub_date_key` calls `timestamp()` with no guard, which raises on
+  Windows. Low-medium confidence.
+
+### Ruled out (so they don't get re-investigated)
+
+- The background worker does catch fetch errors — `fetch_rss_feed`
+  failures become `feed_failed`, not a crash — including a bogus feed
+  charset and an HTML page instead of RSS.
+- An OPML starting with an XML declaration or a BOM parses fine.
+- Episodes with no audio file are already filtered out before queueing.
+- `parse_opml_text` recursing ~1,000 outlines deep would raise
+  `RecursionError`, but real exports nest 1–3 levels, so that isn't his file.
+
+### Things that are actually good — do NOT change
+
+- Per-feed failure isolation: one bad feed fails as a status line, never
+  takes down the other feeds or the tab.
+- The threading guards: real bound methods with `sender()` identity checks
+  on every worker signal — that pattern already fixed a real shipped crash,
+  and the queue worker mirrors it.
+- The batch dialog's "start when ready": pressing Start while titles are
+  still loading queues the start instead of demanding a second click.
+- The queue survives restarts: persisted to disk and reloaded on launch.
+- The staged update is reused, not re-downloaded.
+- The diarization wizard verifies before claiming "ready": the setup state
+  only flips to verified after the token actually passes a real access
+  check against the required repos.
