@@ -8,6 +8,7 @@ transcription starts or a saved transcript opens.
 """
 from __future__ import annotations
 
+import logging
 import re
 import uuid
 from pathlib import Path
@@ -43,7 +44,7 @@ except ImportError:  # QtMultimedia not installed: no audio playback/preview.
     QAudioOutput = QMediaPlayer = None  # type: ignore[assignment]
     _MULTIMEDIA = False
 
-from core import updater
+from core import log_sender, updater
 from core.diarization import verification_key
 from core.engine import (
     COOKIES_FILE,
@@ -64,6 +65,8 @@ from ui.library_tab import LibraryTab
 from ui.podcasts_tab import PodcastsTab
 from ui.results_view import ResultsView
 from ui.up_next_tab import UpNextTab
+
+_logger = logging.getLogger(__name__)
 
 VIDEO_EXTENSIONS = (".mp4", ".mov", ".mkv", ".avi")
 AUTOSAVE_DIR = Path.home() / "Documents" / "TranscriberGUI Autosaves"
@@ -217,6 +220,15 @@ class MainWindow(QMainWindow):
             self.up_next_tab.stop()
         self.podcasts_tab.stop_background_work()
         self._stop_player()
+        # Send the log back, AFSD-style, when a GitHub token is saved in
+        # Settings -- best effort, never blocks closing for long (10 s
+        # timeout inside the sender) and never raises.
+        try:
+            ok, message = log_sender.send_logs_if_configured(self._settings)
+            if ok:
+                _logger.info("Log send on close: %s", message)
+        except Exception:  # noqa: BLE001 - closing must never fail on a send
+            pass
         super().closeEvent(event)
 
     # ------------------------------------------------------------------
@@ -394,6 +406,23 @@ class MainWindow(QMainWindow):
         layout.addWidget(self.diarize_panel)
         self.diarize_panel.setVisible(False)
         self.diarize_checkbox.toggled.connect(self._on_diarize_toggled)
+
+        # --- send logs: paste a GitHub token once, logs go to the repo
+        # when the app closes or crashes, or press Send logs now ---
+        logs_row = QHBoxLayout()
+        logs_row.addWidget(QLabel("Send logs to GitHub"))
+        self.logs_token_input = QLineEdit()
+        self.logs_token_input.setEchoMode(QLineEdit.EchoMode.Password)
+        self.logs_token_input.setPlaceholderText("Paste a GitHub token to send logs...")
+        self.logs_token_input.editingFinished.connect(self._on_logs_token_edited)
+        logs_row.addWidget(self.logs_token_input, stretch=1)
+        self.logs_send_button = QPushButton("Send logs now")
+        self.logs_send_button.clicked.connect(self._on_send_logs_clicked)
+        logs_row.addWidget(self.logs_send_button)
+        layout.addLayout(logs_row)
+        self.logs_status_label = QLabel("")
+        layout.addWidget(self.logs_status_label)
+        self._refresh_logs_status()
 
         layout.addWidget(QLabel("Recent transcripts"))
         self.recent_list = QListWidget()
@@ -650,6 +679,28 @@ class MainWindow(QMainWindow):
         self.diarize_panel.setVisible(checked)
         if checked:
             self._refresh_diarize_setup_state()
+
+    # --- send logs: token + manual send (auto-send runs on close/crash) ---
+    def _on_logs_token_edited(self) -> None:
+        # The field is cleared after saving: the token is never shown
+        # back, and the status line says whether one is saved.
+        log_sender.save_token(self._settings, self.logs_token_input.text())
+        self.logs_token_input.clear()
+        self._refresh_logs_status()
+
+    def _on_send_logs_clicked(self) -> None:
+        ok, message = log_sender.send_logs_if_configured(self._settings)
+        self.logs_status_label.setText(message if ok else f"Could not send logs: {message}")
+
+    def _refresh_logs_status(self) -> None:
+        if log_sender.has_token(self._settings):
+            self.logs_status_label.setText(
+                "Token saved. Logs send automatically when the app closes or crashes."
+            )
+        else:
+            self.logs_status_label.setText(
+                "Paste a GitHub token above to send logs when the app closes or crashes."
+            )
 
     def _refresh_diarize_setup_state(self) -> None:
         # "Verified" means this exact token already passed a real access
