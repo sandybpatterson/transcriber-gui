@@ -176,6 +176,10 @@ class MainWindow(QMainWindow):
         self._update_worker: Optional[updater.UpdateWorker] = None
         self._update_thread: Optional[QThread] = None
         self._apply_after_check = False
+        # Frozen-exe update state: a release waiting to be downloaded
+        # after the check thread winds down.
+        self._download_after_check = False
+        self._pending_release = None
 
         self._build_ui()
 
@@ -1155,11 +1159,14 @@ class MainWindow(QMainWindow):
         self.update_button.setText("Check for updates")
         self.update_button.setToolTip(
             "Can't update while a transcription or channel check is running."
-            if busy else "Check GitHub for a newer version of Scribe."
+            if busy else (
+                "Check GitHub for a newer release of Scribe."
+                if updater.is_frozen() else "Check GitHub for a newer version of Scribe."
+            )
         )
 
-    def _run_update_worker(self, mode: str) -> None:
-        worker = updater.UpdateWorker(mode)
+    def _run_update_worker(self, mode: str, release=None) -> None:
+        worker = updater.UpdateWorker(mode, release)
         thread = QThread()
         worker.moveToThread(thread)
         self._update_worker, self._update_thread = worker, thread
@@ -1167,11 +1174,20 @@ class MainWindow(QMainWindow):
         worker.checked.connect(self._on_update_checked)
         worker.applied.connect(self._on_update_applied)
         worker.failed.connect(self._on_update_failed)
-        for signal in (worker.checked, worker.applied, worker.failed):
+        worker.release_checked.connect(self._on_release_checked)
+        worker.release_downloaded.connect(self._on_release_downloaded)
+        worker.download_progress.connect(self._on_download_progress)
+        # Every terminal signal quits the thread; download_progress is
+        # not terminal (it fires many times), so it is not in this list.
+        for signal in (worker.checked, worker.applied, worker.failed,
+                       worker.release_checked, worker.release_downloaded):
             signal.connect(thread.quit)
         thread.finished.connect(self._cleanup_update_thread)
         self.update_button.setEnabled(False)
-        self.update_button.setText("Checking..." if mode == "check" else "Updating...")
+        self.update_button.setText({
+            "check": "Checking...", "check_release": "Checking...",
+            "apply": "Updating...", "download_release": "Downloading...",
+        }.get(mode, "Working..."))
         thread.start()
 
     def _cleanup_update_thread(self) -> None:
@@ -1188,10 +1204,21 @@ class MainWindow(QMainWindow):
             self._apply_after_check = False
             self._run_update_worker("apply")
             return
+        # Same dance as the git path above, for the frozen download step.
+        if self._download_after_check:
+            self._download_after_check = False
+            release = self._pending_release
+            self._pending_release = None
+            if release is not None:
+                self._run_update_worker("download_release", release)
+                return
         self._refresh_update_button()
 
     def _check_for_updates(self) -> None:
         if self._is_busy() or self._update_thread is not None:
+            return
+        if updater.is_frozen():
+            self._run_update_worker("check_release")
             return
         self._run_update_worker("check")
 
@@ -1246,6 +1273,86 @@ class MainWindow(QMainWindow):
     def _on_update_failed(self, message: str) -> None:
         self.status_label.setText("Update failed.")
         QMessageBox.warning(self, "Update failed", message)
+
+    # Frozen-exe updates: download a release, stage it, restart to swap.
+    def _on_release_checked(self, info) -> None:
+        staged = updater.find_staged_update()
+        if staged is not None:
+            if staged.tag == info.latest and info.available:
+                answer = QMessageBox.question(
+                    self, "Update ready",
+                    f"Version {info.latest} is already downloaded. Restart now to install it?",
+                )
+                if answer == QMessageBox.StandardButton.Yes:
+                    self._restart_to_install(staged.bat_path)
+                else:
+                    self.status_label.setText("Update downloaded -- restart Scribe to install it.")
+                return
+            # A staged update for an older release -- superseded, drop it.
+            updater.discard_staged_update()
+        if not info.available:
+            self.status_label.setText(f"Scribe is up to date ({info.current}).")
+            return
+        size_mb = info.size_bytes // (1024 * 1024) if info.size_bytes else 0
+        answer = QMessageBox.question(
+            self, "Update available",
+            f"Version {info.latest} is available"
+            + (f" ({size_mb} MB download)" if size_mb else "")
+            + ".\n\nUpdate now? Scribe will download it, then restart to install.",
+        )
+        if answer != QMessageBox.StandardButton.Yes:
+            return
+        if self._is_busy():
+            QMessageBox.information(
+                self, "Busy", "A transcription or channel check started -- update again once it finishes."
+            )
+            return
+        # The check thread is still winding down; its cleanup handler
+        # starts the download step -- unless that cleanup already ran
+        # while the question dialog was open.
+        if self._update_thread is None:
+            self._run_update_worker("download_release", info)
+        else:
+            self._pending_release = info
+            self._download_after_check = True
+
+    def _on_download_progress(self, downloaded: int, total: int) -> None:
+        if total:
+            self.status_label.setText(
+                f"Downloading update... {downloaded / (1024 * 1024):.0f} / {total / (1024 * 1024):.0f} MB"
+            )
+            self.update_button.setText(f"Downloading... {100 * downloaded // total}%")
+        else:
+            self.status_label.setText(f"Downloading update... {downloaded / (1024 * 1024):.0f} MB")
+
+    def _on_release_downloaded(self, bat_path: str) -> None:
+        answer = QMessageBox.question(
+            self, "Update downloaded",
+            "The update is downloaded and ready. Restart now to install it?",
+        )
+        if answer != QMessageBox.StandardButton.Yes:
+            self.status_label.setText("Update downloaded -- restart Scribe to install it.")
+            return
+        self._restart_to_install(bat_path)
+
+    def _restart_to_install(self, bat_path) -> None:
+        """Launch the swap script and quit; it installs after we exit."""
+        if self._is_busy():
+            QMessageBox.information(
+                self, "Busy",
+                "A transcription or channel check is running -- restart once it finishes to install the update.",
+            )
+            return
+        self.status_label.setText("Restarting to install the update...")
+        try:
+            updater.launch_update_script(Path(bat_path))
+        except OSError as exc:
+            QMessageBox.warning(
+                self, "Restart failed",
+                f"Scribe couldn't start the installer ({exc}). Close and reopen it, then check for updates again.",
+            )
+            return
+        QTimer.singleShot(300, self.close)
 
     # ------------------------------------------------------------------
     # Export
