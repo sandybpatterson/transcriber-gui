@@ -28,6 +28,16 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
+      - name: Write version stamp
+        # The exe carries version.json so Check for updates can tell what
+        # it is: the release tag on tag builds, else just the commit sha.
+        shell: python
+        run: |
+          import json, os
+          ref = os.environ.get("GITHUB_REF", "")
+          tag = os.environ.get("GITHUB_REF_NAME") if ref.startswith("refs/tags/") else None
+          json.dump({"tag": tag, "sha": os.environ["GITHUB_SHA"]}, open("version.json", "w"))
+
       - uses: actions/setup-python@v5
         with:
           python-version: "3.11"
