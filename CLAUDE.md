@@ -77,11 +77,9 @@ here, not the second. If picking this up again, running a real transcription
 against a real short video is the highest-value next check.
 
 ### What's not done
-- **No `.exe` has been run yet.** The build is now automated: `.github/workflows/build-exe.yml`
+- **The exe is built and released (v1.0.0, 2026-11-28), and the owner has installed and launched it** -- but no transcription has run in it yet. `.github/workflows/build-exe.yml`
   builds it on a Windows runner on every push to main (artifact under Actions) and attaches the zip
-  to a GitHub Release on `v*` tags. `build.spec` is updated (icon bundled) but the first CI build
-  has not run yet, so the exe itself is still unproven -- the first real check is launching it on a
-  clean Windows machine with no Python installed. PyInstaller doesn't cross-compile, so the build
+  to a GitHub Release on `v*` tags. PyInstaller doesn't cross-compile, so the build
   can only ever run on Windows (locally: `pip install pyinstaller && pyinstaller build.spec`).
 - No automated test suite (the tests described above were one-off manual verification scripts in a
   scratch directory, not checked into the repo -- nothing to run automatically, nothing wired up).
@@ -198,7 +196,21 @@ that file changed, then relaunches Scribe and closes the old window.
 - Refuses to update if this folder has uncommitted code changes.
 - Workflow: every change is committed and pushed to
   `sandybpatterson/transcriber-gui`, so other copies can pick it up.
-- The window title shows the running commit, e.g. `Scribe (fcb2553)`.
+- The window title shows the running commit, e.g. `Scribe (fcb2553)`,
+  or the release tag in the exe, e.g. `Scribe (v1.0.1)`.
+- Frozen exe (PyInstaller bundle): the same button downloads the newest
+  release zip instead -- no git repo inside the bundle, so it checks
+  `releases/latest` against the `version.json` stamp the CI build writes
+  into the bundle, downloads `TranscriberGUI-windows.zip` with progress,
+  extracts it next to the running app, and swaps the folders over with a
+  batch script that runs after the app quits (Windows locks the running
+  exe). The old folder is kept as `TranscriberGUI-old` until the new
+  version launches once, then cleaned up at startup. User data is never
+  in the app folder (autosaves/Library/queue live in
+  ~/Documents/TranscriberGUI Autosaves, settings in QSettings), so the
+  swap can't lose any of it; imageio-ffmpeg's binary is re-downloaded
+  on first use after an update. A downloaded-but-not-installed update
+  is offered again on the next check instead of re-downloading.
 
 ---
 
@@ -210,12 +222,15 @@ that file changed, then relaunches Scribe and closes the old window.
   the zip to a GitHub Release on that tag. Download, unzip, double-click `TranscriberGUI.exe` --
   no Python needed. `build.spec` bundles the app icon and notes the size caveat (torch comes in
   with pyannote.audio, so the unpacked bundle is roughly 1-2 GB).
-- Check for updates (git pull) does NOT apply to the exe build -- there is no git repo inside the
-  bundle, so the update check errors out and the user downloads a fresh build instead. Do not
-  "fix" the updater to work in the exe without a design for replacing a running frozen app.
-- Still unproven: the first CI build has not run yet, and no exe has ever been launched. First
-  real check is on a clean Windows machine with no Python: launch, transcribe a short video,
-  confirm ffmpeg auto-fetch works.
+- Check for updates works in the exe too now (added 2026-11-28, v1.0.1):
+  it downloads the newest release and swaps itself over -- see
+  "Self-update from GitHub" above. The v1.0.0 exe predates it, so a v1.0.0
+  copy still needs one manual download from the Releases page; from
+  v1.0.1 on, the button does the whole job.
+- First launch done: the owner installed v1.0.0 and launched it
+  (2026-11-28). Still unproven: no transcription has run in the exe yet.
+  First real check is on a clean Windows machine with no Python:
+  transcribe a short video, confirm ffmpeg auto-fetch works.
 
 ---
 
