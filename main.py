@@ -25,6 +25,7 @@ from pathlib import Path
 from PySide6.QtGui import QIcon
 from PySide6.QtWidgets import QApplication
 
+from core import updater
 from core.app_logging import setup_logging
 from ui.dark_style import DARK_STYLESHEET
 from ui.main_window import MainWindow
@@ -34,6 +35,13 @@ ICON_PATH = Path(__file__).resolve().parent / "assets" / "icon.ico"
 
 def main() -> int:
     setup_logging()
+    # Remove the previous version's backup folder, if an update left one
+    # behind. The new version has proven it can launch by getting here;
+    # a cleanup failure never blocks startup.
+    try:
+        updater.cleanup_after_update()
+    except Exception:  # noqa: BLE001 - startup must never fail on cleanup
+        pass
     app = QApplication(sys.argv)
     app.setStyleSheet(DARK_STYLESHEET)
     if ICON_PATH.exists():
