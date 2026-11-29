@@ -110,8 +110,13 @@ class BatchSetupDialog(QDialog):
         # the lookup in flight is for stale text, so a fresh one starts
         # once it finishes instead of leaving the table out of date.
         self._lookup_dirty = False
+        # Rows whose File name cell the user edited by hand while titles
+        # were still loading -- a looked-up title must not silently
+        # overwrite that edit once it arrives.
+        self._user_edited_rows: set[int] = set()
 
         self._build_ui()
+        self.table.itemChanged.connect(self._on_table_item_changed)
 
     def _build_ui(self) -> None:
         layout = QVBoxLayout(self)
@@ -255,6 +260,8 @@ class BatchSetupDialog(QDialog):
         """One row per URL, with a fallback file name until its real title
         arrives. Rebuilding here (rather than appending) is what lets a
         playlist expansion or a dropped duplicate reshape the list."""
+        self._user_edited_rows.clear()  # a fresh table means fresh rows
+        self.table.blockSignals(True)
         self.table.setRowCount(len(urls))
         for row, url in enumerate(urls):
             video_item = QTableWidgetItem(url)
@@ -265,6 +272,7 @@ class BatchSetupDialog(QDialog):
             self.table.setItem(row, 1, length_item)
             fallback_name = url_fallback_name(url)
             self.table.setItem(row, 2, QTableWidgetItem(_slugify(fallback_name)))
+        self.table.blockSignals(False)
 
     def _on_queue_ready(self, urls: list[str]) -> None:
         if self.sender() is not self._worker:
@@ -290,7 +298,20 @@ class BatchSetupDialog(QDialog):
         length_item = self.table.item(row, 1)
         if length_item is not None:
             length_item.setText(_format_duration(duration))
+        if row in self._user_edited_rows:
+            # The owner already typed a real file name for this row while
+            # the title was still loading -- a looked-up title used to
+            # silently overwrite that edit the moment it arrived.
+            return
+        # Blocked so this programmatic set can't itself be mistaken for a
+        # user edit by _on_table_item_changed.
+        self.table.blockSignals(True)
         self.table.setItem(row, 2, QTableWidgetItem(_slugify(title)))
+        self.table.blockSignals(False)
+
+    def _on_table_item_changed(self, item: QTableWidgetItem) -> None:
+        if item.column() == 2:
+            self._user_edited_rows.add(item.row())
 
     def _cleanup_lookup_thread(self) -> None:
         if self.sender() is not self._thread:

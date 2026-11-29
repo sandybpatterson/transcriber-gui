@@ -72,6 +72,7 @@ class LibraryTab(QWidget):
         self.table.verticalHeader().setVisible(False)
         self.table.setSelectionBehavior(QAbstractItemView.SelectRows)
         self.table.setEditTriggers(QAbstractItemView.NoEditTriggers)
+        self.table.itemSelectionChanged.connect(self._update_buttons)
 
         self.open_button = QPushButton("Open")
         self.open_button.clicked.connect(self._on_open_clicked)
@@ -97,7 +98,7 @@ class LibraryTab(QWidget):
         layout.addWidget(self.table)
         layout.addLayout(buttons)
 
-        self.refresh()
+        self.refresh()  # also sets initial button state
 
     # ------------------------------------------------------------------
     # Data
@@ -111,6 +112,7 @@ class LibraryTab(QWidget):
             self.table.setItem(row, 1, QTableWidgetItem(entry["source"]))
             self.table.setItem(row, 2, QTableWidgetItem(_format_created(entry["created"])))
         self._apply_filter()
+        self._update_buttons()
 
     def _selected_entry(self) -> Optional[dict]:
         """The entry for the selected row, or None if no row is selected."""
@@ -118,6 +120,17 @@ class LibraryTab(QWidget):
         if row < 0 or row >= len(self._entries):
             return None
         return self._entries[row]
+
+    def _update_buttons(self) -> None:
+        # Open/Export/Delete used to stay clickable with nothing selected
+        # and silently do nothing -- no feedback that there was nothing to
+        # act on.
+        enabled = self._selected_entry() is not None
+        self.open_button.setEnabled(enabled)
+        self.export_txt_button.setEnabled(enabled)
+        self.export_srt_button.setEnabled(enabled)
+        self.export_docx_button.setEnabled(enabled)
+        self.delete_button.setEnabled(enabled)
 
     # ------------------------------------------------------------------
     # Search

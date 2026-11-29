@@ -607,3 +607,114 @@ reading as automatic when it isn't, and the pre-1970 episode date crash
 on Windows). These lean more toward product/design judgment calls than
 confirmed bugs with one clear fix, which is why they were left for the
 owner to weigh in on rather than guessed at.
+
+---
+
+## Owner direction on the open items (November 29, 2026)
+
+Asked directly, in order:
+
+1. **Scope for this pass**: just the one-liners for now, not the
+   first-pass redesign items -- but see below, since the owner then
+   answered the design questions anyway and that direction is recorded
+   here for whenever they're picked up.
+2. **Queue auto-start**: no auto-start the moment something lands in the
+   queue. One explicit press, then the whole queue runs one item after
+   another without asking again -- which is already how `QueueWorker`
+   behaves; what actually needs fixing is the naming (see item 20 below).
+3. **Settings duplication**: not a small fix -- merge Up Next *into* the
+   Transcribe tab as its queue section, so there is only one settings row,
+   full stop, rather than two that can disagree.
+4. **Reopening transcripts**: Library tab only. Drop the Recent list on
+   Intake and Up Next's separate Open Transcript entry point.
+
+Items 20 and 21 below (the tab merge and the reopen consolidation) carry
+out 3 and 4. Item 2's direction is already satisfied by the existing
+`QueueWorker` design -- the merge's renaming work covers what was
+actually broken about it (two different words, "Convert Queue" and
+"Start transcription", for the same action).
+
+---
+
+## One-liners fixed (November 29, 2026)
+
+Four of the seven "also found" one-liners, each verified against a real
+repro:
+
+- **Failed transcription stranding on Studio**: `_on_transcription_failed`
+  now returns to Intake automatically when there's nothing to show (no
+  segments at all), but stays on Studio with exports enabled when a
+  partial transcript exists before the failure -- so a real partial
+  result isn't bounced away from, only a dead end with nothing to look at.
+- **Batch title lookup overwriting a hand-edited filename**: the File
+  name column's `itemChanged` is now tracked per row
+  (`_user_edited_rows`); `_on_title_found` skips a row the owner already
+  typed into, instead of silently replacing it the moment the real title
+  arrives. Verified live: an edited row keeps its text, an untouched row
+  still gets the looked-up title.
+- **A single feed saved as `.xml` misrouted to the OPML parser**:
+  `parse_podcast_import_file` now falls back to reading the document as
+  a single RSS/Atom feed (via its own `<link rel="self">`) when the OPML
+  parser correctly finds zero `<outline>` elements in it -- that's often
+  not a bad file, just not a subscription list at all. Verified against a
+  real single-feed `.xml` with a self link, a real OPML file (unaffected),
+  and a feed with no self link (falls back cleanly, no crash).
+- **Library buttons clickable with nothing selected**: Open/Export/Delete
+  now track `itemSelectionChanged` and disable themselves with no row
+  selected, matching every other list-with-actions in the app. Verified
+  live: disabled on an empty library, disabled with entries but no
+  selection, enabled the moment a row is selected.
+
+Remaining one-liners (queue progress percent/count, the "Watch YouTube
+Channels" label, the pre-1970 date crash) and the tab merge (items 3-4
+above) are tracked separately below as they're picked up.
+
+---
+
+## Logging pass (November 29, 2026)
+
+Asked directly by the owner, alongside "leave notes for what you've
+changed": several modules at the center of today's fixes had *zero*
+logging -- `core/podcasts.py`, `core/library.py`, `ui/podcasts_tab.py`,
+`ui/up_next_tab.py`, `ui/batch_setup_dialog.py`, `ui/batch_summary_dialog.py`,
+`exporters.py`, `ui/library_tab.py`. That's not an oversight to wave off:
+it's the literal reason the OPML freeze (#7 above) took real
+investigation to find instead of a one-line answer from the log --
+nothing in that code path ever raised, so nothing was ever logged.
+
+Added, matching the existing `logger = logging.getLogger(__name__)` +
+lazy `%s`/`%d` convention from `core/engine.py` and `core/queue_worker.py`:
+
+- **`core/podcasts.py`**: `fetch_rss_feed` now logs each feed's fetch and
+  parse time on success, and elapsed time plus the reason on failure.
+  This is the single highest-value addition -- if a OPML-sized hydration
+  is ever slow again, the log shows exactly which feed(s) and how long,
+  with no need to read the UI code first. `parse_podcast_import_file`
+  logs how many URLs it found per import, by suffix.
+- **`core/library.py`**: logs every save, in-place overwrite, and delete
+  (with path and segment count), plus a warning (previously fully
+  silent) when `list_library_entries` skips a corrupt sidecar.
+- **`ui/podcasts_tab.py`**: logs hydration start (feed count) and finish
+  (total elapsed time -- the other half of the OPML-freeze diagnostic
+  pair above), and the two new lifecycle events from today's #12/#13 fix
+  (a new subscription confirmed-and-saved vs. dropped-because-it-never-
+  loaded).
+- **`ui/up_next_tab.py`**: logs a Convert press (item count), a cancel
+  (how many items got reset from "running", tying directly to today's #8
+  fix), the finish summary's counts, and a retry request.
+- **`ui/main_window.py`**: the Studio-edit-save failure path (`except
+  OSError: pass`) now actually logs via `_logger.exception` instead of
+  swallowing the error with no trace. The staged-update detection in
+  `_refresh_update_button` logs once per distinct staged version --
+  deliberately *not* on every tick of its 1-second timer, which would
+  have just spammed the log for as long as an update sat there.
+- **`core/updater.py`**: `discard_staged_update` now logs when it throws
+  away a superseded staged update.
+
+Verified end to end through the real `setup_logging()` / rotating file
+handler (not just that the calls don't raise): a real `app.log` was
+produced and inspected after driving the actual code paths -- OPML
+import, library save/overwrite/delete, a real feed-hydration failure
+through actual Qt threads, and five rapid-fire calls to
+`_refresh_update_button` with a staged update already present, confirming
+exactly one log line rather than one per tick.

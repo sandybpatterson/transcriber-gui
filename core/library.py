@@ -8,12 +8,15 @@ and the timestamped segments.
 from __future__ import annotations
 
 import json
+import logging
 import re
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Iterable, Optional, Union
 
 from core.engine import Segment
+
+logger = logging.getLogger(__name__)
 
 AUTOSAVE_BASE = Path.home() / "Documents" / "TranscriberGUI Autosaves"
 
@@ -90,6 +93,7 @@ def save_to_library(
     }
     path = _unique_path(directory, _slugify(title), ".json")
     path.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
+    logger.info("Saved to library: %s (%d segment(s))", path, len(data["segments"]))
     return path
 
 
@@ -116,6 +120,7 @@ def overwrite_library_entry(
         "segments": [_segment_to_dict(segment) for segment in segments],
     }
     path.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
+    logger.info("Library entry updated in place: %s (%d segment(s))", path, len(data["segments"]))
 
 
 def _read_entry(path: Path) -> dict:
@@ -157,7 +162,10 @@ def list_library_entries(library_dir: Path | None = None) -> list[dict]:
     for path in directory.glob("*.json"):
         try:
             entries.append(_read_entry(path))
-        except (OSError, ValueError):
+        except (OSError, ValueError) as exc:
+            # Previously silent -- a corrupt sidecar just vanished from the
+            # Library with no trace of why it stopped showing up.
+            logger.warning("Skipping unreadable library entry %s: %s", path, exc)
             continue
     entries.sort(key=lambda entry: (entry["created"], entry["path"].name), reverse=True)
     return entries
@@ -176,6 +184,7 @@ def delete_library_entry(path: Union[str, Path]) -> None:
     """Remove a sidecar file; a missing file is a no-op."""
     try:
         Path(path).unlink()
+        logger.info("Deleted library entry: %s", path)
     except FileNotFoundError:
         pass
 

@@ -443,6 +443,7 @@ def find_staged_update() -> StagedUpdate | None:
 
 def discard_staged_update() -> None:
     """Throw away a staged update (a newer release superseded it)."""
+    logger.info("Discarding staged update (superseded by a newer release)")
     shutil.rmtree(_staging_dir(), ignore_errors=True)
     tmp = Path(tempfile.gettempdir())
     for name in (UPDATE_BAT_NAME, PENDING_FILE_NAME, RELEASE_ASSET):

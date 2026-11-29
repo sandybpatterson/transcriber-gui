@@ -11,6 +11,8 @@ terminate() is acceptable here exactly as in BatchSetupDialog.
 
 from __future__ import annotations
 
+import logging
+import time
 import uuid
 from datetime import timezone
 from typing import Optional
@@ -37,6 +39,8 @@ except ImportError:  # QtMultimedia not installed: no audio preview.
     _MULTIMEDIA = False
 
 from core.podcasts import Episode, PodcastFeed, fetch_rss_feed, parse_podcast_import_file
+
+logger = logging.getLogger(__name__)
 
 _SETTINGS_KEY = "podcast_feeds"
 _ALL_EPISODES = "__all__"
@@ -136,6 +140,7 @@ class PodcastsTab(QWidget):
         # show *why* instead of "Loading feed..." forever with no retry.
         self._feed_errors: dict[str, str] = {}
         self._retry_feed_url: Optional[str] = None  # which feed Retry acts on
+        self._hydration_started: Optional[float] = None  # time.monotonic(), for logging
         self._worker: Optional[FeedHydrationWorker] = None
         self._thread: Optional[QThread] = None
         self._current_episodes: list[Episode] = []
@@ -525,9 +530,12 @@ class PodcastsTab(QWidget):
         if self._thread is not None and self._thread.isRunning():
             # Never run two hydrations at once; the pending URLs will
             # be picked up by the next init/add once this one finishes.
+            logger.info("Hydration already running; %d feed(s) queued for next time", len(feed_urls))
             return
         if not feed_urls:
             return
+        logger.info("Hydration starting: %d feed(s)", len(feed_urls))
+        self._hydration_started = time.monotonic()
         self._worker = FeedHydrationWorker(feed_urls)
         self._thread = QThread()
         self._worker.moveToThread(self._thread)
@@ -550,6 +558,7 @@ class PodcastsTab(QWidget):
             # only now is it worth persisting.
             self._unconfirmed_feeds.discard(feed_url)
             self._save_stored_feeds()
+            logger.info("New subscription confirmed and saved: %s", feed_url)
         self._refresh_show_list()
         self._set_status(f"Loaded: {feed.title or feed_url}")
 
@@ -566,6 +575,7 @@ class PodcastsTab(QWidget):
                 self._feed_urls.remove(feed_url)
             self._feeds.pop(feed_url, None)
             self._set_status(f"Could not subscribe to {feed_url}: {error}")
+            logger.info("New subscription dropped (never loaded): %s", feed_url)
         else:
             # An existing, previously-working subscription just failed to
             # refresh -- it stays subscribed; it may load next time, or
@@ -576,6 +586,12 @@ class PodcastsTab(QWidget):
     def _on_hydration_thread_finished(self) -> None:
         if self.sender() is not self._thread:
             return
+        if self._hydration_started is not None:
+            # The single most useful line for a repeat of the OPML freeze:
+            # if this number is ever large again, it's a performance
+            # problem, not a mystery -- no need to read the UI code first.
+            logger.info("Hydration finished in %.1fs", time.monotonic() - self._hydration_started)
+            self._hydration_started = None
         if self._thread is not None:
             self._thread.deleteLater()
         if self._worker is not None:

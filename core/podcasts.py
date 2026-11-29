@@ -9,7 +9,9 @@ from __future__ import annotations
 
 import html
 import json
+import logging
 import re
+import time
 import urllib.error
 import urllib.request
 import xml.etree.ElementTree as ET
@@ -17,6 +19,8 @@ from dataclasses import dataclass, field
 from datetime import datetime
 from email.utils import parsedate_to_datetime
 from pathlib import Path
+
+logger = logging.getLogger(__name__)
 
 __all__ = [
     "Episode",
@@ -402,12 +406,20 @@ def fetch_rss_feed(feed_url: str, timeout: int = 30) -> PodcastFeed:
 
     Raises RuntimeError with a plain-English message on network or
     HTTP failure.
+
+    Logs how long each feed actually took. This is deliberate: the OPML
+    freeze (CLAUDE.md, Nov 29) produced no error and nothing in the log at
+    all, because nothing here raised -- it just ran slowly, repeatedly, on
+    the GUI thread. A log line per feed with its elapsed time is what
+    would have told us *which* feed (or that it was all of them) without
+    reading the UI code at all.
     """
     if not feed_url or not str(feed_url).strip().lower().startswith(("http://", "https://")):
         raise RuntimeError(f"Invalid feed URL: {feed_url!r}")
     request = urllib.request.Request(
         feed_url, headers={"User-Agent": _USER_AGENT}
     )
+    started = time.monotonic()
     try:
         with urllib.request.urlopen(request, timeout=timeout) as response:
             raw = response.read()
@@ -418,18 +430,35 @@ def fetch_rss_feed(feed_url: str, timeout: int = 30) -> PodcastFeed:
                 charset = None
             body = raw.decode(charset or "utf-8", errors="replace")
     except urllib.error.HTTPError as exc:
+        logger.warning(
+            "Feed fetch failed after %.1fs: %s (HTTP %d)", time.monotonic() - started, feed_url, exc.code
+        )
         raise RuntimeError(
             f"Could not fetch podcast feed: server returned HTTP {exc.code} for {feed_url}"
         ) from exc
     except urllib.error.URLError as exc:
+        logger.warning(
+            "Feed fetch failed after %.1fs: %s (%s)", time.monotonic() - started, feed_url, exc.reason
+        )
         raise RuntimeError(
             f"Could not fetch podcast feed: network error reaching {feed_url} ({exc.reason})"
         ) from exc
     except (TimeoutError, OSError) as exc:
+        logger.warning(
+            "Feed fetch failed after %.1fs: %s (%s)", time.monotonic() - started, feed_url, exc
+        )
         raise RuntimeError(
             f"Could not fetch podcast feed: network error reaching {feed_url} ({exc})"
         ) from exc
-    return parse_rss_text(body, feed_url=feed_url)
+    fetch_elapsed = time.monotonic() - started
+    parse_started = time.monotonic()
+    feed = parse_rss_text(body, feed_url=feed_url)
+    parse_elapsed = time.monotonic() - parse_started
+    logger.info(
+        "Feed loaded: %s (%d episodes, fetch %.1fs, parse %.2fs)",
+        feed_url, len(feed.episodes), fetch_elapsed, parse_elapsed,
+    )
+    return feed
 
 
 # ---------------------------------------------------------------------------
@@ -510,6 +539,38 @@ def extract_urls_from_text(text: str) -> list[str]:
     return _dedupe(urls)
 
 
+def _feed_self_url(xml_text: str) -> str | None:
+    """A single feed document's own canonical URL, if it declares one.
+
+    Used to tell a lone RSS/Atom feed saved as ``.xml`` (every importer
+    sends that suffix to the OPML parser, which correctly finds zero
+    <outline> elements in it since it isn't a subscription list at all)
+    apart from a genuinely empty or malformed OPML file. Returns None for
+    anything that isn't a single feed, or that is but declares no self
+    link to subscribe to.
+    """
+    try:
+        root = ET.fromstring(xml_text)
+    except ET.ParseError:
+        return None
+    local = _local_name(root.tag)
+    if local == "rss":
+        container = _child(root, "channel")
+        if container is None:
+            return None
+    elif local in ("feed", "channel"):
+        container = root
+    else:
+        return None
+    for child in container:
+        if _local_name(child.tag) != "link":
+            continue
+        href = child.attrib.get("href")
+        if child.attrib.get("rel", "").lower() == "self" and href:
+            return href.strip()
+    return None
+
+
 def parse_podcast_import_file(path) -> list[str]:
     """Parse a podcast import file, dispatching on its suffix.
 
@@ -523,14 +584,31 @@ def parse_podcast_import_file(path) -> list[str]:
     suffix = file_path.suffix.lower()
     if suffix in (".opml", ".xml"):
         text = file_path.read_text(encoding="utf-8", errors="replace")
-        return parse_opml_text(text)
+        urls = parse_opml_text(text)
+        if not urls:
+            # Not necessarily an empty/bad OPML file -- could be a single
+            # feed's own XML, which correctly has no <outline> elements
+            # for the OPML parser to find.
+            self_url = _feed_self_url(text)
+            if self_url:
+                logger.info(
+                    "Import file %s has no OPML outlines but resolved as a single feed: %s",
+                    file_path.name, self_url,
+                )
+                return [self_url]
+        logger.info("Import file %s (OPML): %d feed URL(s) found", file_path.name, len(urls))
+        return urls
     if suffix == ".json":
         try:
             with file_path.open(encoding="utf-8") as handle:
                 obj = json.load(handle)
         except json.JSONDecodeError as exc:
             raise ValueError(f"Could not parse JSON import file: {exc}") from exc
-        return parse_json_feeds(obj)
+        urls = parse_json_feeds(obj)
+        logger.info("Import file %s (JSON): %d feed URL(s) found", file_path.name, len(urls))
+        return urls
     # .txt / .csv / unknown suffix: plain-text URL extraction.
     text = file_path.read_text(encoding="utf-8", errors="replace")
-    return extract_urls_from_text(text)
+    urls = extract_urls_from_text(text)
+    logger.info("Import file %s (plain text): %d feed URL(s) found", file_path.name, len(urls))
+    return urls

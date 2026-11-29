@@ -10,6 +10,7 @@ disconnected -- force-stop is terminate() plus a non-blocking poll.
 from __future__ import annotations
 
 import json
+import logging
 import uuid
 from pathlib import Path
 from typing import Optional
@@ -32,6 +33,8 @@ from PySide6.QtWidgets import (
 
 from core.engine import LANGUAGES, MODEL_SIZE_LABELS, MODEL_SIZES
 from core.queue_worker import QueueWorker
+
+logger = logging.getLogger(__name__)
 
 DEFAULT_OUTPUT_DIR = Path.home() / "Documents" / "Batch Transcripts"
 QUEUE_FILE = Path.home() / "Documents" / "TranscriberGUI Autosaves" / "up_next_queue.json"
@@ -391,6 +394,7 @@ class UpNextTab(QWidget):
         if not queued:
             self.status_label.setText("Nothing queued to convert.")
             return
+        logger.info("Up Next: converting %d item(s)", len(queued))
         self._last_run_ids = {item["id"] for item in queued}
 
         self._worker = QueueWorker(
@@ -522,9 +526,11 @@ class UpNextTab(QWidget):
         # shows as running forever, even across a restart (Convert only
         # picks up "queued", Retry only "failed"/"cancelled"), with no way
         # to move or remove it.
+        reset_count = sum(1 for item in self._items if item.get("status") == "running")
         for item in self._items:
             if item.get("status") == "running":
                 item["status"] = "cancelled"
+        logger.info("Up Next: queue cancelled (%d item(s) reset from running)", reset_count)
         self.status_label.setText("Cancelled.")
         self._persist_queue()
         self._refresh_table()
@@ -539,6 +545,7 @@ class UpNextTab(QWidget):
         done = sum(1 for item in this_run if item.get("status") == "done")
         skipped = sum(1 for item in this_run if item.get("status") == "skipped")
         failed = sum(1 for item in this_run if item.get("status") == "failed")
+        logger.info("Up Next: run finished (%d done, %d skipped, %d failed)", done, skipped, failed)
         self.status_label.setText(f"Up Next complete: {done} done, {skipped} skipped, {failed} failed.")
         self._persist_queue()
         self._refresh_table()
@@ -564,6 +571,7 @@ class UpNextTab(QWidget):
             return
         dialog = BatchSummaryDialog(results, self._output_dir, self)
         if dialog.exec() and dialog.retry_requested:
+            logger.info("Up Next: retry requested from the summary dialog")
             self._on_retry()
             # The worker that just finished is still winding down at this
             # exact moment (its finished signal reaches thread.quit() only

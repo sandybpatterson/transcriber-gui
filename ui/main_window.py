@@ -205,6 +205,7 @@ class MainWindow(QMainWindow):
         self._update_state_timer = QTimer(self)
         self._update_state_timer.timeout.connect(self._refresh_update_button)
         self._update_state_timer.start(1000)
+        self._last_seen_staged_tag: Optional[str] = None  # for logging, not spamming every tick
         self._refresh_update_button()
 
     def closeEvent(self, event) -> None:
@@ -557,7 +558,7 @@ class MainWindow(QMainWindow):
                 created=self._open_library_created,
             )
         except OSError:
-            pass  # best-effort, same as the fresh-save path
+            _logger.exception("Could not save Studio edit back to %s", self._open_library_path)
         self.library_tab.refresh()
 
     def _on_podcast_queue_requested(self, items) -> None:
@@ -1204,6 +1205,15 @@ class MainWindow(QMainWindow):
         self.status_label.setText("Failed.")
         note = self._autosave_note()
         QMessageBox.critical(self, "Transcription failed", f"{message}{note}")
+        if self.results_view.segments():
+            # Something was transcribed before the failure (e.g. the text
+            # finished but diarization broke) -- worth keeping visible and
+            # exportable, not just a mention in the message box above.
+            self._set_export_enabled(True)
+        else:
+            # Nothing to show at all -- don't strand on an empty Studio
+            # page whose only way out is a button simply labeled "New".
+            self._show_intake()
 
     def _on_transcription_cancelled(self) -> None:
         if self.sender() is not self._worker:
@@ -1262,6 +1272,12 @@ class MainWindow(QMainWindow):
         # at startup, since this method already runs once in __init__.
         staged = updater.find_staged_update() if updater.is_frozen() else None
         if staged is not None:
+            if staged.tag != self._last_seen_staged_tag:
+                # Logged once per distinct staged version, not every tick
+                # of this 1-second timer -- that would just spam the log
+                # for as long as the update sits there.
+                _logger.info("Update staged and ready: %s", staged.tag)
+                self._last_seen_staged_tag = staged.tag
             self.update_button.setEnabled(not busy)
             self.update_button.setText("Restart to install update")
             self.update_button.setToolTip(
@@ -1269,6 +1285,7 @@ class MainWindow(QMainWindow):
                 if busy else f"Version {staged.tag} is downloaded and ready. Click to restart and install it."
             )
             return
+        self._last_seen_staged_tag = None  # next staged update (even the same tag) logs again
         self.update_button.setEnabled(not busy)
         self.update_button.setText("Check for updates")
         self.update_button.setToolTip(
