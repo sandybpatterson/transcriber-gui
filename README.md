@@ -48,8 +48,9 @@ Every push to `main` builds a Windows `.exe` automatically. Grab the latest
 [Releases](../../releases) page). Unzip it and double-click
 `TranscriberGUI.exe` inside the `TranscriberGUI` folder. The download is big
 (roughly 1–2 GB unpacked) because offline speaker diarization needs PyTorch.
-The exe copy can't do Check for updates — just download a fresh build when a
-new version lands.
+From v1.0.1 on, the exe updates itself: **Check for updates** in the app
+downloads the newest release and installs it when you restart. (v1.0.0
+predates that, so a v1.0.0 copy needs one manual download first.)
 
 ## Setup
 
