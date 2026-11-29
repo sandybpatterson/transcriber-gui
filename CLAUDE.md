@@ -526,3 +526,84 @@ below), which is why the log had no traceback.
 - The diarization wizard verifies before claiming "ready": the setup state
   only flips to verified after the token actually passes a real access
   check against the required repos.
+
+---
+
+## Deep-pass fixes applied (November 29, 2026)
+
+All 10 of the deep-pass issues above (7–16) are fixed and verified --
+each against a real, isolated repro, not just read and reasoned about:
+
+- **#7 (the OPML freeze)**: confirmed the actual mechanism -- clearing and
+  rebuilding the show list recreates every `QListWidgetItem`, including
+  the current one, so reselecting "All Episodes" at the same row still
+  fires `currentRowChanged` every time, and that rebuild called
+  `_feed_url_for_episode()` (a full scan of every feed) once per episode.
+  Fixed by building the episode-to-show-title map directly while already
+  iterating each feed, plus a 500-episode render cap. Verified with a
+  synthetic 60-feed/40-episode timing test: 204x faster, identical output
+  (74ms -> 0.36ms per rebuild; ~4.5s -> ~22ms across a full OPML import).
+- **#8 (stuck "running" item)**: `_on_queue_cancelled` now resets any
+  item still "running" back to "cancelled" so Retry and Clear Completed
+  can reach it. Verified live.
+- **#9 (vanishing edits)**: added `ResultsView.segments_changed` and
+  `core.library.overwrite_library_entry` (writes to the same sidecar
+  path, preserves the original `created` timestamp); MainWindow saves on
+  every edit while a Library entry is open. Verified: signal fires on a
+  real table edit, and the overwrite reuses the same file rather than
+  creating a new one.
+- **#10 (URL paste leaves Start disabled)**: the URL box now accepts
+  itself the moment the text looks like a valid URL, instead of requiring
+  Enter or "Use URL". Verified live.
+- **#11 (one bad batch line blocks everything)**: invalid lines are now
+  skipped (with a warning naming them) instead of aborting the whole
+  lookup.
+- **#12 (failed feed stuck "Loading feed..." forever)** and **#13 (bad
+  URL saved before it loads)**: redesigned together, since they share the
+  same subscribe/hydrate lifecycle. A feed is now "unconfirmed" until its
+  first successful load -- only then does it get written to QSettings; a
+  brand-new URL that fails is dropped entirely rather than kept around
+  failing on every future launch. An *existing* confirmed feed that fails
+  still stays subscribed (unchanged, intentionally), but now shows its
+  real error with a Retry button instead of "Loading feed..." forever.
+  Verified end to end with a local HTTP server: failing-then-removed for
+  a new subscription, and failing-then-error-shown-then-Retry-recovers for
+  an existing one.
+- **#14 (OPML prefers homepage over feed)**: `parse_opml_text` now always
+  prefers `xmlUrl` over a plain `url` attribute, regardless of which one
+  the file lists first. Verified with a synthetic OPML with the attributes
+  in both orders.
+- **#15 (declining restart loses the update)**: `_refresh_update_button`
+  now checks for a staged update on every refresh (including its own
+  1-second timer, and at startup) and shows "Restart to install update"
+  persistently until it's actually installed or superseded, instead of
+  resetting to "Check for updates" the moment the dialog closes. Clicking
+  it while staged installs directly rather than re-checking GitHub.
+  Verified live with a faked staged update.
+- **#16 (no real finish summary)**: Up Next now shows `BatchSummaryDialog`
+  when a queue finishes, mapped from its own item shape. While fixing
+  this, also closed the adjacent "also found" issue where both the status
+  line and (now) the dialog counted every `"done"`/`"failed"` item ever
+  left in the list rather than just the run that just finished --
+  `_last_run_ids` scopes both to the Convert press that actually produced
+  them. Retry re-queues and re-converts; since the worker's `finished`
+  signal reaches this handler *before* `thread.quit()`, `is_busy()` can
+  still read `True` for a beat right after a run ends, so retry waits
+  (non-blocking, no `wait()`) for that to clear rather than silently
+  no-op. Verified end to end with a real queue (one item succeeds, one
+  fails, retry re-runs just the failure, confirmed with both an
+  event-pumping and a worst-case non-pumping dialog stub).
+
+**Still open, not touched this pass:** the first-pass items (1-6: the
+Transcribe/Up Next settings duplication, the queue needing a second
+press, "Convert Queue" vs "Start transcription" naming, three places to
+reopen a transcript, podcast import having no summary, the logs token
+row's placement) and the remaining "also found" one-liners (the failed-
+single-transcription popup stranding the user on "New", batch title
+lookup overwriting a hand edit, a lone `.xml` feed misrouted to the OPML
+parser, Library buttons being clickable with nothing selected, no
+percent/item-count during a running queue, "Watch YouTube Channels"
+reading as automatic when it isn't, and the pre-1970 episode date crash
+on Windows). These lean more toward product/design judgment calls than
+confirmed bugs with one clear fix, which is why they were left for the
+owner to weigh in on rather than guessed at.

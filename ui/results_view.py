@@ -50,6 +50,7 @@ class ResultsView(QWidget):
     COLUMNS = ("Start", "Speaker", "Text")
 
     timestamp_clicked = Signal(float)  # start seconds of the clicked row
+    segments_changed = Signal()  # a segment's text or speaker was edited
 
     def __init__(self, parent=None):
         super().__init__(parent)
@@ -128,6 +129,7 @@ class ResultsView(QWidget):
         self._refresh_column_speakers()
         self._rebuild_speaker_strip()
         self._filter_rows()
+        self.segments_changed.emit()
 
     def _refresh_column_speakers(self) -> None:
         self.table.blockSignals(True)
@@ -193,6 +195,9 @@ class ResultsView(QWidget):
             segment.speaker = item.text() or None
         elif item.column() == 2:
             segment.text = item.text()
+        else:
+            return
+        self.segments_changed.emit()
 
     def _on_cell_clicked(self, row: int, _column: int) -> None:
         if 0 <= row < len(self._segments):

@@ -58,6 +58,10 @@ class UpNextTab(QWidget):
         super().__init__(parent)
         self._settings = QSettings("TranscriberGUI", "TranscriberGUI")
         self._items: list[dict] = []
+        # ids queued into the worker on the current/most recent Convert
+        # press, so the finish summary can report just this run instead of
+        # every "done"/"failed" item ever left sitting in the list.
+        self._last_run_ids: set[str] = set()
         self._worker: Optional[QueueWorker] = None
         self._thread: Optional[QThread] = None
         self._output_dir = Path(self._settings.value("batch_output_dir", str(DEFAULT_OUTPUT_DIR), type=str))
@@ -387,6 +391,7 @@ class UpNextTab(QWidget):
         if not queued:
             self.status_label.setText("Nothing queued to convert.")
             return
+        self._last_run_ids = {item["id"] for item in queued}
 
         self._worker = QueueWorker(
             queued,
@@ -511,6 +516,15 @@ class UpNextTab(QWidget):
     def _on_queue_cancelled(self) -> None:
         if self.sender() is not self._worker:
             return
+        # The worker's own cancel path re-raises TranscriptionCancelled
+        # straight out of run()'s loop without ever setting the in-flight
+        # item back from "running" -- it just stops. Left alone, that item
+        # shows as running forever, even across a restart (Convert only
+        # picks up "queued", Retry only "failed"/"cancelled"), with no way
+        # to move or remove it.
+        for item in self._items:
+            if item.get("status") == "running":
+                item["status"] = "cancelled"
         self.status_label.setText("Cancelled.")
         self._persist_queue()
         self._refresh_table()
@@ -518,14 +532,53 @@ class UpNextTab(QWidget):
         self.queue_changed.emit()
 
     def _show_summary(self) -> None:
-        done = sum(1 for item in self._items if item.get("status") == "done")
-        skipped = sum(1 for item in self._items if item.get("status") == "skipped")
-        failed = sum(1 for item in self._items if item.get("status") == "failed")
+        # Scoped to the items this Convert press actually queued -- not
+        # every "done"/"failed" item ever left sitting in the list, which
+        # is what both the status line and the dialog below used to count.
+        this_run = [item for item in self._items if item.get("id") in self._last_run_ids]
+        done = sum(1 for item in this_run if item.get("status") == "done")
+        skipped = sum(1 for item in this_run if item.get("status") == "skipped")
+        failed = sum(1 for item in this_run if item.get("status") == "failed")
         self.status_label.setText(f"Up Next complete: {done} done, {skipped} skipped, {failed} failed.")
         self._persist_queue()
         self._refresh_table()
         self._update_buttons()
         self.queue_changed.emit()
+        # The status line above was, until now, the only sign a batch had
+        # finished -- no popup, no Open-output-folder button, nothing
+        # beyond a raw error visible only by scrolling the Status column.
+        # BatchSummaryDialog already does all of that; it just needed
+        # Up Next's own item shape instead of the old in-window batch
+        # path's {"url", "filename", "title"} dicts.
+        from ui.batch_summary_dialog import BatchSummaryDialog
+
+        results = [
+            {
+                "title": item.get("title") or item.get("id") or "",
+                "status": item.get("status") or "",
+                "detail": item.get("error") or "",
+            }
+            for item in this_run
+        ]
+        if not results:
+            return
+        dialog = BatchSummaryDialog(results, self._output_dir, self)
+        if dialog.exec() and dialog.retry_requested:
+            self._on_retry()
+            # The worker that just finished is still winding down at this
+            # exact moment (its finished signal reaches thread.quit() only
+            # after this handler, not before) -- is_busy() can still read
+            # True for a beat. A real modal dialog.exec() pumps events
+            # while it's up, so in practice that's long since settled by
+            # the time anyone clicks Retry, but don't depend on that:
+            # wait for it to actually clear rather than silently no-op.
+            self._retry_when_idle()
+
+    def _retry_when_idle(self) -> None:
+        if self.is_busy():
+            QTimer.singleShot(50, self._retry_when_idle)
+            return
+        self._on_convert_clicked()
 
     # ------------------------------------------------------------------
     # Thread cleanup (mirrors MainWindow: never wait() or disconnect())

@@ -206,18 +206,26 @@ class BatchSetupDialog(QDialog):
         if self._thread is not None:
             return
         self._lookup_timer.stop()
-        urls = self._pasted_urls()
-        invalid = [u for u in urls if not is_url(u)]
+        pasted = self._pasted_urls()
+        # One typo'd line among ten pasted URLs used to block the whole
+        # batch -- Start just repeated this same warning forever. Skip the
+        # bad lines and run the rest instead; still say which were skipped,
+        # so a typo doesn't silently drop a video the user meant to queue.
+        urls = [u for u in pasted if is_url(u)]
+        invalid = [u for u in pasted if not is_url(u)]
         if invalid:
             QMessageBox.warning(
-                self, "Not all valid URLs",
-                "These lines don't look like valid URLs:\n\n" + "\n".join(invalid[:10]),
+                self, "Skipping some lines",
+                "These lines don't look like valid URLs and will be skipped:\n\n"
+                + "\n".join(invalid[:10]),
             )
-            return
         if not urls:
-            if self._start_when_ready:
-                self._start_when_ready = False
+            # Already explained why, above, if something was pasted but
+            # none of it was valid -- this message is specifically for
+            # the empty-box case, so don't stack a second, confusing one.
+            if self._start_when_ready and not pasted:
                 QMessageBox.information(self, "Nothing to run", "Paste at least one URL first.")
+            self._start_when_ready = False
             return
 
         self._urls = urls

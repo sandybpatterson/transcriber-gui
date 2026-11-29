@@ -450,12 +450,18 @@ def parse_opml_text(text: str) -> list[str]:
     def walk(elem) -> None:
         for child in list(elem):
             if _local_name(child.tag) == "outline":
-                for key, value in child.attrib.items():
-                    if key.lower() in ("xmlurl", "url") and isinstance(value, str):
-                        url = value.strip()
-                        if url.startswith(("http://", "https://")):
-                            urls.append(url)
-                            break
+                # Always prefer xmlUrl over a plain "url" attribute. Some
+                # OPML exports carry both on the same <outline> (xmlUrl for
+                # the real feed, url for the show's homepage) -- picking
+                # whichever happened to come first in attribute order
+                # subscribed to the homepage instead of the feed, silently
+                # dropping the show (it then fails to load as "not a feed").
+                attrs = {k.lower(): v for k, v in child.attrib.items()}
+                candidate = attrs.get("xmlurl") or attrs.get("url")
+                if isinstance(candidate, str):
+                    url = candidate.strip()
+                    if url.startswith(("http://", "https://")):
+                        urls.append(url)
                 walk(child)
             else:
                 walk(child)

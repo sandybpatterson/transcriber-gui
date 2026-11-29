@@ -93,6 +93,31 @@ def save_to_library(
     return path
 
 
+def overwrite_library_entry(
+    path: Union[str, Path],
+    title: str,
+    segments: Iterable[Union[Segment, dict]],
+    source: str = "",
+    created: str = "",
+) -> None:
+    """Rewrite an existing sidecar in place (same path, no uniquifying).
+
+    For saving edits made in the Studio back to the entry they came from --
+    unlike :func:`save_to_library`, which always creates a new file. Keeps
+    the original ``created`` timestamp (pass the entry's own value) so
+    editing a speaker name doesn't reshuffle the Library's newest-first
+    order.
+    """
+    path = Path(path)
+    data = {
+        "title": title,
+        "source": source,
+        "created": created or datetime.now(timezone.utc).isoformat(),
+        "segments": [_segment_to_dict(segment) for segment in segments],
+    }
+    path.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
+
+
 def _read_entry(path: Path) -> dict:
     """Read one sidecar file into the entry dict shape.
 

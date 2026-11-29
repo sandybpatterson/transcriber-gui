@@ -127,6 +127,15 @@ class PodcastsTab(QWidget):
         self._settings = QSettings("TranscriberGUI", "TranscriberGUI")
         self._feed_urls: list[str] = self._load_stored_feeds()
         self._feeds: dict[str, PodcastFeed] = {}  # feed_url -> loaded feed
+        # A feed added this session that has never yet loaded successfully.
+        # Not persisted to QSettings until its first load succeeds -- a bad
+        # URL used to be saved immediately and then fail on every future
+        # launch until removed by hand.
+        self._unconfirmed_feeds: set[str] = set()
+        # Last known error per feed_url, so a failed/never-tried feed can
+        # show *why* instead of "Loading feed..." forever with no retry.
+        self._feed_errors: dict[str, str] = {}
+        self._retry_feed_url: Optional[str] = None  # which feed Retry acts on
         self._worker: Optional[FeedHydrationWorker] = None
         self._thread: Optional[QThread] = None
         self._current_episodes: list[Episode] = []
@@ -178,6 +187,10 @@ class PodcastsTab(QWidget):
         self._show_info_label = QLabel("")
         self._show_info_label.setWordWrap(True)
         detail_layout.addWidget(self._show_info_label)
+        self._retry_button = QPushButton("Retry")
+        self._retry_button.setVisible(False)
+        self._retry_button.clicked.connect(self._on_retry_feed_clicked)
+        detail_layout.addWidget(self._retry_button)
         self._search_input = QLineEdit()
         self._search_input.setPlaceholderText("Search episodes...")
         self._search_input.textChanged.connect(self._on_search_changed)
@@ -230,12 +243,18 @@ class PodcastsTab(QWidget):
         self._settings.setValue(_SETTINGS_KEY, self._feed_urls)
 
     def _subscribe(self, feed_url: str, hydrate: bool = True) -> bool:
-        """Add a feed URL if new. Returns True if it was added."""
+        """Add a feed URL if new. Returns True if it was added.
+
+        Not saved to QSettings yet -- _on_feed_loaded persists it on its
+        first successful load. A URL that never loads even once is never
+        written at all, so a typo doesn't fail on every future launch
+        until removed by hand.
+        """
         feed_url = feed_url.strip()
         if not feed_url or feed_url in self._feed_urls:
             return False
         self._feed_urls.append(feed_url)
-        self._save_stored_feeds()
+        self._unconfirmed_feeds.add(feed_url)
         self._refresh_show_list()
         if hydrate:
             self._start_hydration([feed_url])
@@ -245,6 +264,8 @@ class PodcastsTab(QWidget):
         if feed_url in self._feed_urls:
             self._feed_urls.remove(feed_url)
         self._feeds.pop(feed_url, None)
+        self._unconfirmed_feeds.discard(feed_url)
+        self._feed_errors.pop(feed_url, None)
         self._save_stored_feeds()
         self._refresh_show_list()
 
@@ -335,29 +356,46 @@ class PodcastsTab(QWidget):
             self._show_title_label.setText("All Episodes")
             self._show_info_label.setText("")
             episodes: list[Episode] = []
-            show_titles: dict[str, str] = {}
+            # Built in the same pass that already has each episode's own
+            # feed in hand -- O(episodes) total. The previous version
+            # looked up each episode's show with a full linear scan over
+            # every feed's episode list (_feed_url_for_episode), making
+            # this O(episodes^2); with dozens of feeds that is the freeze
+            # the owner hit importing a large OPML, since this whole
+            # rebuild re-runs on every single feed that finishes loading.
+            episode_show_titles: dict[int, str] = {}
             for url in self._feed_urls:
                 feed = self._feeds.get(url)
                 if feed is None:
                     continue
-                show_titles[url] = feed.title or url
+                show_title = feed.title or url
+                for ep in feed.episodes:
+                    episode_show_titles[id(ep)] = show_title
                 episodes.extend(feed.episodes)
             self._current_show_title = ""
             self._current_episodes = _newest_first(episodes)
-            # Remember which show each episode came from for the subtitle.
-            self._episode_show_titles = {
-                id(ep): show_titles.get(self._feed_url_for_episode(ep), "")
-                for ep in self._current_episodes
-            }
+            self._episode_show_titles = episode_show_titles
             self._queue_latest_button.setEnabled(False)
             self._remove_feed_button.setEnabled(False)
+            self._retry_button.setVisible(False)
+            self._retry_feed_url = None
         else:
             feed = self._feeds.get(feed_url)
             if feed is None:
                 self._show_title_label.setText(feed_url)
-                self._show_info_label.setText("Loading feed...")
+                error = self._feed_errors.get(feed_url)
+                if error:
+                    # Used to say "Loading feed..." forever, even for a
+                    # feed that failed (or was never attempted) -- no
+                    # error shown, no way to try again short of removing
+                    # and re-adding it.
+                    self._show_info_label.setText(f"Could not load this feed:\n{error}")
+                else:
+                    self._show_info_label.setText("Loading feed...")
                 self._current_episodes = []
                 self._current_show_title = ""
+                self._retry_button.setVisible(bool(error))
+                self._retry_feed_url = feed_url
             else:
                 self._show_title_label.setText(feed.title or feed_url)
                 info = feed.author or ""
@@ -366,31 +404,47 @@ class PodcastsTab(QWidget):
                 self._show_info_label.setText(info)
                 self._current_episodes = list(feed.episodes)
                 self._current_show_title = feed.title or feed_url
+                self._retry_button.setVisible(False)
+                self._retry_feed_url = None
             self._episode_show_titles = {}
-            self._queue_latest_button.setEnabled(True)
+            self._queue_latest_button.setEnabled(feed is not None)
             self._remove_feed_button.setEnabled(True)
         self._render_episodes()
 
-    def _feed_url_for_episode(self, episode: Episode) -> str:
-        for url, feed in self._feeds.items():
-            if any(ep is episode for ep in feed.episodes):
-                return url
-        return ""
+    def _on_retry_feed_clicked(self) -> None:
+        if self._retry_feed_url:
+            self._start_hydration([self._retry_feed_url])
 
     def _on_search_changed(self, _text: str) -> None:
         self._render_episodes()
 
+    # Second line of defense against a huge OPML: even with the lookup
+    # above fixed, creating thousands of QListWidgetItems is itself slow.
+    # Cap what actually renders; search still narrows down to any episode.
+    _MAX_RENDERED_EPISODES = 500
+
     def _render_episodes(self) -> None:
         query = self._search_input.text().strip().lower()
         self._episode_list.clear()
+        shown = 0
+        matching = 0
         for episode in self._current_episodes:
             if query and query not in episode.title.lower():
+                continue
+            matching += 1
+            if shown >= self._MAX_RENDERED_EPISODES:
                 continue
             duration = _format_duration(episode.duration_seconds)
             text = f"{episode.title} — {duration}" if duration else episode.title
             item = QListWidgetItem(text)
             item.setData(Qt.ItemDataRole.UserRole, episode)
             self._episode_list.addItem(item)
+            shown += 1
+        if matching > shown:
+            self._set_status(
+                f"Showing the newest {shown} of {matching} episodes — "
+                "search narrows this down."
+            )
 
     def _on_episode_selected(self, _current, _previous) -> None:
         # A new selection stops any playing preview.
@@ -490,14 +544,33 @@ class PodcastsTab(QWidget):
         if not isinstance(feed, PodcastFeed):
             return
         self._feeds[feed_url] = feed
+        self._feed_errors.pop(feed_url, None)
+        if feed_url in self._unconfirmed_feeds:
+            # First successful load confirms a brand-new subscription --
+            # only now is it worth persisting.
+            self._unconfirmed_feeds.discard(feed_url)
+            self._save_stored_feeds()
         self._refresh_show_list()
         self._set_status(f"Loaded: {feed.title or feed_url}")
 
     def _on_feed_failed(self, feed_url: str, error: str) -> None:
         if self.sender() is not self._worker:
             return
-        # A failed feed stays subscribed; it may load next time.
-        self._set_status(f"Could not load {feed_url}: {error}")
+        self._feed_errors[feed_url] = error
+        if feed_url in self._unconfirmed_feeds:
+            # Never loaded even once -- don't keep a dead subscription
+            # around, and since it was never saved, nothing to clean up
+            # in QSettings either.
+            self._unconfirmed_feeds.discard(feed_url)
+            if feed_url in self._feed_urls:
+                self._feed_urls.remove(feed_url)
+            self._feeds.pop(feed_url, None)
+            self._set_status(f"Could not subscribe to {feed_url}: {error}")
+        else:
+            # An existing, previously-working subscription just failed to
+            # refresh -- it stays subscribed; it may load next time, or
+            # via the Retry button shown for it now.
+            self._set_status(f"Could not load {feed_url}: {error}")
         self._refresh_show_list()
 
     def _on_hydration_thread_finished(self) -> None:

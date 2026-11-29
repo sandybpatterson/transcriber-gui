@@ -57,7 +57,12 @@ from core.engine import (
     is_url,
     url_fallback_name,
 )
-from core.library import list_library_entries, save_to_library, segments_from_entry
+from core.library import (
+    list_library_entries,
+    overwrite_library_entry,
+    save_to_library,
+    segments_from_entry,
+)
 from exporters import export_docx, export_srt, export_txt
 from ui.channel_manager_dialog import ChannelManagerDialog
 from ui.diarization_setup_wizard import DiarizationSetupWizard
@@ -147,6 +152,13 @@ class MainWindow(QMainWindow):
         # a URL source fell back to Path(url).stem, producing garbage
         # like "watch?v=xyz" instead of the actual episode title.
         self._current_title: Optional[str] = None
+        # Set only while the Studio shows a transcript opened from the
+        # Library -- lets edits save back to that same sidecar instead of
+        # just vanishing when the user navigates away (there was no Save
+        # button and no unsaved-changes warning; save_to_library was only
+        # ever called when a fresh transcription finished).
+        self._open_library_path: Optional[Path] = None
+        self._open_library_created: str = ""
         self._settings = QSettings("TranscriberGUI", "TranscriberGUI")
         self._channel_dialog: Optional[ChannelManagerDialog] = None
 
@@ -318,6 +330,7 @@ class MainWindow(QMainWindow):
         self.url_input = QLineEdit()
         self.url_input.setPlaceholderText("https://www.youtube.com/watch?v=...")
         self.url_input.returnPressed.connect(self._use_url)
+        self.url_input.textChanged.connect(self._on_url_text_changed)
         url_row.addWidget(self.url_input, stretch=1)
         use_url_button = QPushButton("Use URL")
         use_url_button.clicked.connect(self._use_url)
@@ -326,7 +339,7 @@ class MainWindow(QMainWindow):
 
         channels_row = QHBoxLayout()
         self.update_button = QPushButton("Check for updates")
-        self.update_button.clicked.connect(self._check_for_updates)
+        self.update_button.clicked.connect(self._on_update_button_clicked)
         channels_row.addWidget(self.update_button)
         channels_row.addStretch(1)
         batch_button = QPushButton("Transcribe multiple URLs...")
@@ -463,6 +476,7 @@ class MainWindow(QMainWindow):
 
         self.results_view = ResultsView()
         self.results_view.timestamp_clicked.connect(self._on_results_timestamp_clicked)
+        self.results_view.segments_changed.connect(self._on_studio_edit)
         layout.addWidget(self.results_view, stretch=1)
 
         export_row = QHBoxLayout()
@@ -490,6 +504,7 @@ class MainWindow(QMainWindow):
 
     def _show_intake(self) -> None:
         self._stop_player()
+        self._open_library_path = None
         self._stack.setCurrentWidget(self._intake_page)
         self._refresh_recent_list()
 
@@ -512,6 +527,8 @@ class MainWindow(QMainWindow):
         segments = segments_from_entry(entry)
         self.results_view.set_segments(segments)
         self._current_title = entry.get("title") or None
+        self._open_library_path = entry.get("path")
+        self._open_library_created = entry.get("created") or ""
         source = entry.get("source") or ""
         # Playback only works for a local file that still exists.
         self.video_path = source if source and not is_url(source) and Path(source).exists() else None
@@ -520,6 +537,28 @@ class MainWindow(QMainWindow):
         self._set_export_enabled(bool(segments))
         self._show_studio()
         self.status_label.setText(f"Opened {self._current_title or 'transcript'} from the Library.")
+
+    def _on_studio_edit(self) -> None:
+        """A speaker rename or text edit just happened in the Studio.
+
+        Only reopened Library transcripts have anywhere to save back to --
+        a transcription in progress or just finished isn't done until
+        _on_transcription_finished writes its own sidecar, which still
+        happens exactly as before.
+        """
+        if self._open_library_path is None:
+            return
+        try:
+            overwrite_library_entry(
+                self._open_library_path,
+                self._current_title or "Transcript",
+                self.results_view.segments(),
+                source=self.video_path or "",
+                created=self._open_library_created,
+            )
+        except OSError:
+            pass  # best-effort, same as the fresh-save path
+        self.library_tab.refresh()
 
     def _on_podcast_queue_requested(self, items) -> None:
         # Episodes without an audio file (a feed entry with no enclosure)
@@ -646,6 +685,13 @@ class MainWindow(QMainWindow):
             QMessageBox.warning(self, "Not a URL", "That doesn't look like a valid http(s) URL.")
             return
         self._set_video_path(url)
+
+    def _on_url_text_changed(self, text: str) -> None:
+        # Pasting a URL (or typing one out) used to leave Start greyed out
+        # until Enter or "Use URL" was pressed -- nothing else enables
+        # Start. Accept it the moment it looks valid instead.
+        if is_url(text.strip()):
+            self._set_video_path(text.strip())
 
     def _set_video_path(self, path: str) -> None:
         self.video_path = path
@@ -907,6 +953,7 @@ class MainWindow(QMainWindow):
         self.progress_bar.setVisible(True)
         self.status_label.setText("Starting...")
         self._current_title = None
+        self._open_library_path = None
         self._studio_title_label.setText("Transcribing...")
 
         language = LANGUAGES.get(self.language_combo.currentText())
@@ -1206,6 +1253,22 @@ class MainWindow(QMainWindow):
         if self._update_thread is not None:
             return  # Check/update in progress -- its own handlers own the button.
         busy = self._is_busy()
+        # While an update is staged, say so persistently -- this used to
+        # reset to "Check for updates" the moment a check finished (or on
+        # this method's own 1-second timer), so declining the restart
+        # prompt just once hid the downloaded update until the owner
+        # happened to check again by hand; closing Scribe normally never
+        # installed it either. Checked here means it's also checked right
+        # at startup, since this method already runs once in __init__.
+        staged = updater.find_staged_update() if updater.is_frozen() else None
+        if staged is not None:
+            self.update_button.setEnabled(not busy)
+            self.update_button.setText("Restart to install update")
+            self.update_button.setToolTip(
+                "A transcription or channel check is running -- restart once it finishes to install."
+                if busy else f"Version {staged.tag} is downloaded and ready. Click to restart and install it."
+            )
+            return
         self.update_button.setEnabled(not busy)
         self.update_button.setText("Check for updates")
         self.update_button.setToolTip(
@@ -1264,6 +1327,28 @@ class MainWindow(QMainWindow):
                 self._run_update_worker("download_release", release)
                 return
         self._refresh_update_button()
+
+    def _on_update_button_clicked(self) -> None:
+        # While an update is staged, the button offers to install it
+        # directly rather than re-running a GitHub check for a release
+        # already sitting on disk.
+        if updater.is_frozen():
+            staged = updater.find_staged_update()
+            if staged is not None:
+                if self._is_busy():
+                    QMessageBox.information(
+                        self, "Busy",
+                        "A transcription or channel check is running -- restart once it finishes to install.",
+                    )
+                    return
+                answer = QMessageBox.question(
+                    self, "Update ready",
+                    f"Version {staged.tag} is downloaded and ready. Restart now to install it?",
+                )
+                if answer == QMessageBox.StandardButton.Yes:
+                    self._restart_to_install(staged.bat_path)
+                return
+        self._check_for_updates()
 
     def _check_for_updates(self) -> None:
         if self._is_busy() or self._update_thread is not None:
