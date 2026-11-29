@@ -256,6 +256,18 @@ app uploads `app.log` to `logs/<UTC stamp>/app.log` in this repo:
   `build.spec` now adds `collect_data_files("faster_whisper")` to datas.
   Rule: any package whose runtime needs a data file must be in datas,
   not just hiddenimports. Ships in v1.0.3.
+- Small-download setup (added 2026-11-29): `Install TranscriberGUI.bat`
+  in the repo root. The owner did not want the ~440 MB exe bundle as the
+  only download, so the setup is the small route: source zip (under 1 MB)
+  plus this file. It checks for Python 3.11+ (uses a good system Python,
+  else downloads 3.12.8 into the folder, same pattern as Install AFSD.bat),
+  makes a private `.venv`, pip-installs the core libraries, asks before
+  installing speaker identification (pyannote.audio + torch, ~2 GB — safe
+  to skip, pyannote is imported lazily in core/diarization.py), asks
+  before making a desktop shortcut, then launches via pythonw. Re-runs
+  skip what is already there. Updates for a setup install are manual for
+  now (re-download the source); the in-app updater's git path assumes a
+  clone.
 
 ---
 
