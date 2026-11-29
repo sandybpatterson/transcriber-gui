@@ -248,9 +248,14 @@ app uploads `app.log` to `logs/<UTC stamp>/app.log` in this repo:
   copy still needs one manual download from the Releases page; from
   v1.0.1 on, the button does the whole job.
 - First launch done: the owner installed v1.0.0 and launched it
-  (2026-11-28). Still unproven: no transcription has run in the exe yet.
-  First real check is on a clean Windows machine with no Python:
-  transcribe a short video, confirm ffmpeg auto-fetch works.
+  (2026-11-28). First transcription in the exe FAILED (2026-11-29):
+  a 2h45m queue item died at VAD init with
+  `onnxruntime ... NoSuchFile: ... faster_whisper\assets\silero_vad_v6.onnx`.
+  Cause: `build.spec` listed faster-whisper in hiddenimports (code only)
+  but never bundled its data file. Fixed the same day:
+  `build.spec` now adds `collect_data_files("faster_whisper")` to datas.
+  Rule: any package whose runtime needs a data file must be in datas,
+  not just hiddenimports. Ships in v1.0.3.
 
 ---
 
