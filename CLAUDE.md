@@ -1234,3 +1234,46 @@ raises for the callers to handle. `py_compile` clean on `engine.py`.
 Not verified here: a real first-run download on Windows (no
 faster-whisper on this VM) -- the first real proof is the status label
 counting up on Trenton's PC when a model downloads.
+
+---
+
+## Queue pause button (November 30, 2026)
+
+Approved follow-up #5, built at the owner's request (2026-11-30). Until
+now the queue only had Stop, and Stop strands the running item (review
+issue 8) -- there was no way to simply hold the queue and come back to
+it.
+
+- `core/queue_worker.py`: `QueueWorker` gained `_pause_requested` plus
+  `request_pause()` / `request_resume()` and a `paused` signal. In
+  `run()`'s item loop, after the cancel check and before each item, a
+  pause request emits `paused` and waits in a `QThread.msleep(200)`
+  loop that keeps checking `_cancel_requested` -- Stop still works
+  while paused, and the queue ends instead of starting the next item.
+  Pause takes effect BETWEEN items only: transcription itself is a
+  blocking call and cannot pause mid-item, and the button tooltip says
+  so. No new thread or worker -- the same worker just waits. `request_cancel`
+  is never reused for pause.
+- `ui/up_next_tab.py`: a "Pause" button sits next to Stop in the
+  buttons row, visible only while the queue is busy (same rule as
+  Stop). Pressing it swaps its text to "Resume"; the worker's `paused`
+  signal (real bound method, `sender()` identity guard, same pattern
+  as every other worker signal) sets the status line to "Paused --
+  press Resume to continue." If the user hits Resume before the worker
+  reaches the next item boundary, the wait never happens and the stale
+  signal is ignored. Queue end / cancel / force-stop resets the button
+  (hidden, text back to "Pause").
+- The stranded-item fix from the prework (reset "running" to
+  "cancelled" in `_on_queue_cancelled`) was already in place from the
+  deep-review pass -- verified in the live code, not redone here.
+
+**Verified** with a scratch test (not committed): stubbed Qt signals
+plus the REAL `QueueWorker` driven on a thread with two file items and
+a fake 0.4 s transcription. Three cases pass: pause during item 1 --
+the `paused` signal fires, item 2 does not start while paused, Resume
+lets it run and both finish "done"; Stop while paused -- the queue ends
+promptly with `cancelled`, item 2 stays "queued", thread exits; no
+pause requested -- the queue runs straight through. `py_compile` clean
+on both touched files. Not verified here: the button itself on a real
+Qt run (no PySide6 on this VM) -- the first real proof is pressing
+Pause on Trenton's PC.
