@@ -1360,3 +1360,24 @@ re-run against the updated worker (all three cases pass). `py_compile`
 clean. Not verified here: a real multi-hour retry on Windows (no
 PySide6 on this VM) -- the first real proof is a retry on Trenton's PC
 not re-downloading.
+
+---
+
+## v1.0.4 release (November 30, 2026)
+
+Tag `v1.0.4` at main HEAD `c07876fc8af2`, built by the tag workflow
+(run 46451347115, success, ~8 min). Release published 2026-11-30
+15:39 UTC, asset `TranscriberGUI-windows.zip` 441,048,208 bytes,
+download link returns HTTP 200.
+
+Contents vs v1.0.3 (22 commits): the four approved follow-ups built
+this session (model-download progress, queue pause, check-all-feeds,
+audio cache) plus everything already in main -- the overnight UI
+review fixes, the tab merge, Library-only reopening, partial
+transcripts on queue crash, the three first-install queue fixes, and
+the small-download setup file. `version.json` in the bundle carries
+tag `v1.0.4`, so Check for updates in v1.0.3 will offer this as an
+update and install it with the full-auto updater.
+
+Not verified here: launching the built exe (no Windows on this VM) --
+the first real proof is Trenton downloading v1.0.4 and running it.
