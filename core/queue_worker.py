@@ -22,7 +22,7 @@ from __future__ import annotations
 import logging
 import os
 import re
-import tempfile
+import time
 from pathlib import Path
 from typing import Optional
 
@@ -38,6 +38,7 @@ from core.engine import (
     is_url,
     transcribe_audio,
 )
+from core.library import AUTOSAVE_BASE
 from exporters import export_docx, export_srt, export_txt
 
 logger = logging.getLogger(__name__)
@@ -61,6 +62,49 @@ def _unique_path(directory: Path, stem: str, suffix: str) -> Path:
 def _slugify(name: str) -> str:
     slug = re.sub(r"[^A-Za-z0-9._-]+", "_", name).strip("_")
     return slug[:80] or "transcript"
+
+
+# Downloaded-audio cache (approved follow-up #7, added 2026-11-30):
+# URL audio used to live in a TemporaryDirectory that was deleted when
+# the item finished or failed, so retrying a failed 3-hour podcast
+# re-downloaded all 3 hours. It now lives in a persistent cache dir
+# under the autosave base, next to the Library and the queue file.
+# yt-dlp skips a file that already exists (verified: a second
+# extract_info into the same dir reports "has already been downloaded"
+# and leaves the file's mtime untouched), so a retry reuses the cached
+# download with no extra code -- no extract_info guard needed.
+AUDIO_CACHE_DIR_NAME = "audio-cache"
+# Cache policy (chosen: age-based, not size-based -- a fixed 30 days is
+# predictable for the owner and needs no disk-size bookkeeping): files
+# older than this are deleted when a queue starts. A dozen 3-hour
+# podcast audios is several GB, so skipping a policy was not an option.
+AUDIO_CACHE_MAX_AGE_DAYS = 30
+
+
+def _audio_cache_dir() -> Path:
+    return AUTOSAVE_BASE / AUDIO_CACHE_DIR_NAME
+
+
+def _prune_audio_cache(cache_dir: Path) -> None:
+    """Delete cached audio older than AUDIO_CACHE_MAX_AGE_DAYS.
+
+    Runs once when a queue starts. Never raises -- a cache problem must
+    never stop a queue from running."""
+    cutoff = time.time() - AUDIO_CACHE_MAX_AGE_DAYS * 86400
+    try:
+        cache_dir.mkdir(parents=True, exist_ok=True)
+        removed = 0
+        for path in cache_dir.iterdir():
+            try:
+                if path.is_file() and path.stat().st_mtime < cutoff:
+                    path.unlink()
+                    removed += 1
+            except OSError:
+                continue
+        if removed:
+            logger.info("Audio cache: removed %d file(s) older than %d days", removed, AUDIO_CACHE_MAX_AGE_DAYS)
+    except OSError:
+        pass
 
 
 class QueueWorker(QObject):
@@ -123,6 +167,7 @@ class QueueWorker(QObject):
 
     def run(self) -> None:
         logger.info("Queue starting: %d item(s), model=%s, diarize=%s", len(self.items), self.model_size, self.diarize)
+        _prune_audio_cache(_audio_cache_dir())
         try:
             self.output_dir.mkdir(parents=True, exist_ok=True)
             for item in self.items:
@@ -252,17 +297,23 @@ class QueueWorker(QObject):
                 progress("Extracting audio...")
                 audio_path = extract_audio(source)
                 extracted_audio_path = audio_path
-                download_dir = None
             else:
                 progress("Downloading audio...")
-                download_dir = tempfile.TemporaryDirectory(prefix="transcribergui_queue_")
-                extracted_audio_path = None
+                cache_dir = _audio_cache_dir()
+                try:
+                    cache_dir.mkdir(parents=True, exist_ok=True)
+                except OSError:
+                    pass
                 audio_path = download_audio(
                     source,
-                    output_dir=download_dir.name,
+                    output_dir=str(cache_dir),
                     on_progress=progress,
                     check_cancelled=self._check_cancelled,
                 )
+                # The WAV is a byproduct living in the cache dir; remove
+                # it after use. The raw download stays cached -- that is
+                # the whole point (see the module note above).
+                extracted_audio_path = audio_path
             try:
                 self._check_cancelled()
                 progress("Transcribing...")
@@ -291,12 +342,11 @@ class QueueWorker(QObject):
                     segments = assign_speakers(segments, speaker_segments)
                     self._check_cancelled()
             finally:
-                if download_dir is not None:
-                    download_dir.cleanup()
                 if extracted_audio_path is not None:
                     # This WAV is a byproduct with no further use once
                     # transcribed -- clean it up rather than leaving it
-                    # next to the source file forever.
+                    # next to the source file forever (local files) or
+                    # piling up in the audio cache (URL downloads).
                     try:
                         os.remove(extracted_audio_path)
                     except OSError:
