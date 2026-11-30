@@ -26,7 +26,7 @@ import tempfile
 from pathlib import Path
 from typing import Optional
 
-from PySide6.QtCore import QObject, Signal
+from PySide6.QtCore import QObject, QThread, Signal
 
 from core.captions import fetch_captions
 from core.engine import (
@@ -72,6 +72,7 @@ class QueueWorker(QObject):
     item_skipped = Signal(str)  # item id
     finished = Signal()  # whole queue done (all items terminal)
     cancelled = Signal()
+    paused = Signal()  # worker reached a pause point between items
 
     def __init__(
         self,
@@ -93,6 +94,7 @@ class QueueWorker(QObject):
         self.hf_token = hf_token
         self.formats = list(formats) if formats else [".txt"]
         self._cancel_requested = False
+        self._pause_requested = False
         # Set by _process_one once the item currently running starts
         # transcribing, so run()'s except block can mention a surviving
         # partial transcript in the failure message. Only ever touched
@@ -101,6 +103,19 @@ class QueueWorker(QObject):
 
     def request_cancel(self) -> None:
         self._cancel_requested = True
+
+    def request_pause(self) -> None:
+        """Ask the queue to pause at the next item boundary.
+
+        Takes effect BETWEEN items only -- the item now transcribing is
+        a blocking call and cannot pause mid-item. The wait loop below
+        keeps checking _cancel_requested, so Stop still works while
+        paused. Never reuse request_cancel() for pause: cancel ends the
+        queue, pause just waits."""
+        self._pause_requested = True
+
+    def request_resume(self) -> None:
+        self._pause_requested = False
 
     def _check_cancelled(self) -> None:
         if self._cancel_requested:
@@ -114,6 +129,15 @@ class QueueWorker(QObject):
                 if item.get("status") != "queued":
                     continue
                 self._check_cancelled()
+                if self._pause_requested:
+                    self.paused.emit()
+                    logger.info("Queue paused")
+                    while self._pause_requested and not self._cancel_requested:
+                        QThread.msleep(200)
+                    logger.info("Queue resumed")
+                    # Stop pressed while paused must end the queue, not
+                    # start the next item.
+                    self._check_cancelled()
                 item_id = item["id"]
                 self.item_started.emit(item_id)
                 item["status"] = "running"
