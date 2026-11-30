@@ -1190,3 +1190,47 @@ the existing item's status, while a genuinely new item still gets
 added. Re-ran every prior verification script in this file (the tab
 merge, the Library-only reopening, the partial-transcript crash test)
 to confirm none of this broke anything already fixed this session.
+
+---
+
+## Voice-model download progress (November 30, 2026)
+
+Approved follow-up #1, built at the owner's request (2026-11-30). A first
+run used to sit silent for a full minute while faster-whisper's model
+weights downloaded inside the `WhisperModel` constructor, which has no
+progress hook -- the owner's own log showed exactly that gap.
+
+- `core/engine.py` `transcribe_audio()` now pre-fetches the model with
+  `huggingface_hub.snapshot_download(f"Systran/faster-whisper-{model_size}")`
+  before constructing `WhisperModel`, but only when an `on_progress`
+  callback is wired (both call paths -- single and queue -- wire one, so
+  the status label counts up on either). The snapshot uses the same HF
+  cache the constructor reads, so a pre-fetched model is found locally
+  and NOT re-downloaded.
+- The progress hook is a tiny tqdm stand-in (`_ModelDownloadProgress`
+  in the same file): only the methods huggingface_hub actually calls on
+  a custom `tqdm_class`, verified against the 2.5.0 wheel's
+  `_snapshot_download` / `utils/tqdm` code -- `__init__` with
+  total/desc/... kwargs, `update(n)`, `refresh()`, `set_description()`,
+  `set_description_str()`, `close()`, and direct assignment to `.total`
+  (the aggregate-bar code adds each file's size to the parent bars'
+  totals). Percent is shared across the transfer and reconstruction bars
+  (one lock, one last-percent) so the display only ever climbs, and
+  only reports when `update()` is actually called with n > 0 -- a cached
+  model transfers nothing and shows no download message at all.
+- Failures raise exactly as a constructor failure would, and the
+  existing callers handle them the same way (item failed / error popup)
+  -- nothing is swallowed.
+
+**Verified** with a scratch test (not committed): stubbed
+`huggingface_hub` mimicking the real 2.5.0 aggregate-bar protocol
+(two bars, totals grown per file, updates from two threads) plus a
+stubbed `faster_whisper`. Four cases pass: a fresh download reports
+10%..100% monotonically and `snapshot_download` is called with
+`Systran/faster-whisper-tiny` before `WhisperModel` is constructed; a
+cached model (no bytes transferred) emits no download message; with no
+`on_progress` the prefetch is skipped entirely; a prefetch failure
+raises for the callers to handle. `py_compile` clean on `engine.py`.
+Not verified here: a real first-run download on Windows (no
+faster-whisper on this VM) -- the first real proof is the status label
+counting up on Trenton's PC when a model downloads.
