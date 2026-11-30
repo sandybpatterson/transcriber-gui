@@ -1318,3 +1318,45 @@ says "No new episodes"; a failing feed adds "(1 feed failed to load)";
 no subscriptions says "No feeds subscribed yet". `py_compile` clean.
 Not verified here: a real multi-feed refresh on Windows (no PySide6
 on this VM) -- the first real proof is the button on Trenton's PC.
+
+---
+
+## Keep downloaded audio so retries don't re-download (November 30, 2026)
+
+Approved follow-up #7, built at the owner's request (2026-11-30). The
+queue used to download URL audio into a `TemporaryDirectory` that was
+deleted when the item finished or failed, so retrying a failed 3-hour
+podcast re-downloaded all 3 hours.
+
+- `core/queue_worker.py`: URL audio now downloads into a persistent
+  cache dir, `AUTOSAVE_BASE / "audio-cache"` (next to the Library and
+  the queue file -- no new location invented). No extract_info guard
+  was needed: verified directly against real yt-dlp (2026.11.23) and
+  its source that an existing output file is skipped by default
+  (`existing_video_file` / `report_file_already_downloaded`, no
+  `dl()` call), and a scratch test against a local HTTP server
+  confirmed the second run leaves the cached file's mtime untouched
+  and reports no download progress. The WAV byproduct
+  `extract_audio()` writes into the cache dir is still removed after
+  use; only the raw download is kept.
+- Cache policy (chosen: age-based, not size-based): `_prune_audio_cache()`
+  runs once when a queue starts and deletes cached files older than 30
+  days. A dozen 3-hour podcast audios is several GB, so skipping a
+  policy was not an option; 30 days is predictable and needs no
+  disk-size bookkeeping. Pruning never raises -- a cache problem must
+  never stop a queue.
+- Side benefit (not built here, noted for later): a kept audio file is
+  what review item 3 needs -- Studio playback for URL transcripts --
+  this change unblocks it.
+
+**Verified** with a scratch test (not committed): real yt-dlp + the
+REAL `QueueWorker` against a local HTTP server serving a 3 s mp3, with
+transcription faked to fail once then succeed. Run 1 (fail): the raw
+download lands in the cache and the WAV byproduct is cleaned; run 2
+(retry): the item finishes "done" with the cached file's mtime
+unchanged and no yt-dlp download progress; a 40-day-old file is pruned
+at queue start while a fresh one is kept. The item-2 pause test was
+re-run against the updated worker (all three cases pass). `py_compile`
+clean. Not verified here: a real multi-hour retry on Windows (no
+PySide6 on this VM) -- the first real proof is a retry on Trenton's PC
+not re-downloading.
