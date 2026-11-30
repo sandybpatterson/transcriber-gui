@@ -131,6 +131,11 @@ class UpNextTab(QWidget):
         layout.addLayout(output_row)
 
         self.table = QTableWidget(0, 4)
+        # Without this, the table competed for space against everything
+        # else stacked on the Intake page and got squeezed down to about
+        # one visible row at the app's default window size -- confirmed
+        # directly (owner report: "the up next list is hard to see").
+        self.table.setMinimumHeight(220)
         self.table.setHorizontalHeaderLabels(["Title", "Source", "Length", "Status"])
         self.table.horizontalHeader().setSectionResizeMode(0, QHeaderView.Stretch)
         self.table.horizontalHeader().setSectionResizeMode(1, QHeaderView.Stretch)
@@ -146,6 +151,10 @@ class UpNextTab(QWidget):
         self.move_down_button = QPushButton("Move Down")
         self.move_down_button.clicked.connect(self._on_move_down)
         buttons_row.addWidget(self.move_down_button)
+        self.remove_button = QPushButton("Remove")
+        self.remove_button.setToolTip("Remove the selected item from the queue.")
+        self.remove_button.clicked.connect(self._on_remove_selected)
+        buttons_row.addWidget(self.remove_button)
         self.convert_button = QPushButton("Start Queue")
         self.convert_button.clicked.connect(self._on_convert_clicked)
         buttons_row.addWidget(self.convert_button)
@@ -174,12 +183,29 @@ class UpNextTab(QWidget):
     # Public API
     # ------------------------------------------------------------------
     def add_items(self, items, output_dir=None, formats=None) -> None:
+        """Adds items to the queue, skipping any whose audio source is
+        already queued (regardless of status). Previously "+ Queue" /
+        "Queue Latest 3" from the same feed (or two Transcribe-multiple-
+        URLs runs with an overlapping URL) could pile up the same episode
+        several times with no warning -- audio_url_or_path is the real
+        identity of an episode/file, so that's what's compared."""
         if output_dir is not None:
             self.set_output_dir(output_dir)
         if formats is not None:
             self._formats = list(formats)
             self._apply_formats_to_checkboxes()
+        existing_sources = {
+            item.get("audio_url_or_path")
+            for item in self._items
+            if item.get("audio_url_or_path")
+        }
+        added = 0
+        duplicates = 0
         for item in items:
+            source = (item.get("audio_url_or_path") or "").strip()
+            if source and source in existing_sources:
+                duplicates += 1
+                continue
             copy = dict(item)
             if not copy.get("id"):
                 copy["id"] = uuid.uuid4().hex
@@ -194,10 +220,18 @@ class UpNextTab(QWidget):
             copy.setdefault("language", None)
             copy.setdefault("diarize", False)
             self._items.append(copy)
-        self._persist_queue()
-        self._refresh_table()
-        self._update_buttons()
-        self.queue_changed.emit()
+            if source:
+                existing_sources.add(source)
+            added += 1
+        if added:
+            self._persist_queue()
+            self._refresh_table()
+            self._update_buttons()
+            self.queue_changed.emit()
+        if duplicates:
+            logger.info("Up Next: skipped %d duplicate item(s) already in the queue", duplicates)
+            note = f"{duplicates} episode(s) were already queued and skipped."
+            self.status_label.setText(f"Added {added}. {note}" if added else note)
 
     def is_busy(self) -> bool:
         return self._thread is not None and self._thread.isRunning()
@@ -316,6 +350,12 @@ class UpNextTab(QWidget):
         self.convert_button.setEnabled(not busy and has_queued)
         self.move_up_button.setEnabled(not busy and has_selection and row > 0)
         self.move_down_button.setEnabled(not busy and has_selection and row < len(self._items) - 1)
+        # Disabled while busy, same as Move Up/Down and Retry -- the
+        # worker already took its own snapshot of the queued items at
+        # Start Queue time, so removing one here mid-run wouldn't
+        # actually stop it from being processed, just desync the table
+        # from what's really happening.
+        self.remove_button.setEnabled(not busy and has_selection)
         self.stop_button.setVisible(busy)
         self.stop_button.setEnabled(busy)
         self.retry_button.setEnabled(not busy and has_failed)
@@ -343,6 +383,17 @@ class UpNextTab(QWidget):
         self._persist_queue()
         self._refresh_table()
         self.table.setCurrentCell(row + 1, 0)
+        self._update_buttons()
+        self.queue_changed.emit()
+
+    def _on_remove_selected(self) -> None:
+        row = self.table.currentRow()
+        if not (0 <= row < len(self._items)):
+            return
+        removed = self._items.pop(row)
+        logger.info("Up Next: removed %s (status was %s)", removed.get("title") or removed.get("id"), removed.get("status"))
+        self._persist_queue()
+        self._refresh_table()
         self._update_buttons()
         self.queue_changed.emit()
 

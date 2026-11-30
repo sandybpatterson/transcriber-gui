@@ -1136,3 +1136,57 @@ this (already autosaves), and there's no UI surfacing of "a partial
 transcript exists from a previous crash" beyond the error-message
 breadcrumb above -- no scan-on-startup, no "resume from partial"
 feature. Flagging in case the owner wants that built out later.
+
+---
+
+## First real-world bug reports after installing (November 30, 2026)
+
+Sandy installed via `Install TranscriberGUI.bat` on a real Windows PC
+and reported three issues with the queue section right after the
+Up-Next-into-Transcribe-tab merge above. All three confirmed directly
+(not just read-through) and fixed:
+
+- **"The up next list is hard to see."** Confirmed with a real offscreen
+  render at the app's default 900x700 size: the queue table was
+  squeezed down to **72px tall (about one visible row)**, because the
+  Intake page now stacks the drop zone, several option rows, the logs
+  row, AND the whole queue section with no scrolling -- everything had
+  to fit the window, so the table lost the competition for space. Fixed
+  two ways: `_build_intake_page` now wraps its content in a
+  `QScrollArea` (`setWidgetResizable(True)`, no frame) so nothing is
+  forced to shrink below its natural size, and the queue table itself
+  got `setMinimumHeight(220)` as a floor. Re-measured after the fix:
+  table is 220px tall, about 6 rows visible without scrolling, confirmed
+  with both a before/after screenshot and the same offscreen-geometry
+  script.
+- **"Can't delete anything from it."** There was `Clear Completed`
+  (done/skipped only) but nothing for a single queued, failed, or
+  cancelled row. Added a `Remove` button (`up_next_tab.py`, between Move
+  Down and Start Queue) that deletes exactly the selected row,
+  disabled under the same `not busy` rule as Move Up/Down/Retry --
+  removing a not-yet-started queued item while the worker is mid-run
+  wouldn't actually stop it from being processed anyway (the worker
+  took its own snapshot of the queue at Start Queue time), so disabling
+  avoids a confusing desync between the table and what's actually
+  running.
+- **"Allows duplicates from the same feed when it shouldn't."**
+  `add_items()` never checked for an episode already in the list --
+  clicking "+ Queue" twice, or "Queue Latest 3" overlapping a manual
+  add, piled up the same episode more than once. `add_items()` now
+  tracks every `audio_url_or_path` already in `self._items` (regardless
+  of status -- a finished item's source still counts) and skips any
+  incoming item whose source matches, including duplicates **within**
+  the same incoming batch. Reports a status-line note when it skips
+  anything. `main_window.py`'s `_on_podcast_queue_requested` now
+  *appends* its own "no audio file" note to whatever's already on the
+  status label instead of overwriting it, since both reasons can apply
+  to the same batch.
+
+**Verified**: a real offscreen Qt run confirmed the Remove button
+deletes exactly the selected row and tracks selection state correctly;
+a second run confirmed a duplicate `audio_url_or_path` is skipped both
+across two `add_items()` calls and within a single call, regardless of
+the existing item's status, while a genuinely new item still gets
+added. Re-ran every prior verification script in this file (the tab
+merge, the Library-only reopening, the partial-transcript crash test)
+to confirm none of this broke anything already fixed this session.

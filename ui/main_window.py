@@ -24,6 +24,7 @@ from PySide6.QtWidgets import (
     QCheckBox,
     QComboBox,
     QFileDialog,
+    QFrame,
     QHBoxLayout,
     QLabel,
     QLineEdit,
@@ -31,6 +32,7 @@ from PySide6.QtWidgets import (
     QMessageBox,
     QProgressBar,
     QPushButton,
+    QScrollArea,
     QSlider,
     QStackedWidget,
     QTabWidget,
@@ -308,7 +310,15 @@ class MainWindow(QMainWindow):
         return tab
 
     def _build_intake_page(self) -> QWidget:
-        """Page 0: drop zone, file/URL pickers, options, recent transcripts."""
+        """Page 0: drop zone, file/URL pickers, options, the queue
+        section. Wrapped in a QScrollArea (added 2026-11-30) -- without
+        one, this page's content (drop zone, several option rows, the
+        logs row, and now the whole queue section) was squeezed to fit
+        the window, which starved the queue table down to about one
+        visible row at the app's default size. Owner report: "the up
+        next list is hard to see" -- confirmed directly, measured at
+        72px tall (~1 row) before this fix. Scrolling lets every section
+        keep its natural size instead."""
         page = QWidget()
         layout = QVBoxLayout(page)
 
@@ -459,7 +469,11 @@ class MainWindow(QMainWindow):
         self.up_next_tab.queue_changed.connect(self._on_up_next_changed)
         layout.addWidget(self.up_next_tab, stretch=1)
 
-        return page
+        scroll = QScrollArea()
+        scroll.setWidget(page)
+        scroll.setWidgetResizable(True)
+        scroll.setFrameShape(QFrame.NoFrame)
+        return scroll
 
     def _build_studio_page(self) -> QWidget:
         """Page 1: title bar, audio playback, transcript table, export."""
@@ -579,9 +593,12 @@ class MainWindow(QMainWindow):
             self.up_next_tab.add_items(usable)
             self._show_queue()
         if dropped:
-            self.up_next_tab.status_label.setText(
-                f"{dropped} episode(s) have no audio file to transcribe and were skipped."
-            )
+            # Appended rather than set outright -- add_items() may have
+            # already put its own "N duplicate(s) skipped" note on this
+            # same label, and the two reasons aren't mutually exclusive.
+            note = f"{dropped} episode(s) have no audio file to transcribe and were skipped."
+            existing = self.up_next_tab.status_label.text()
+            self.up_next_tab.status_label.setText(f"{existing} {note}" if existing else note)
 
     def _on_up_next_changed(self) -> None:
         # A queue item finished (or was added/removed): the Library may
