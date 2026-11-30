@@ -976,3 +976,64 @@ import, library save/overwrite/delete, a real feed-hydration failure
 through actual Qt threads, and five rapid-fire calls to
 `_refresh_update_button` with a staged update already present, confirming
 exactly one log line rather than one per tick.
+
+---
+
+## Up Next merged into the Transcribe tab (November 30, 2026)
+
+Carries out item 3 of the owner direction above ("merge these into one
+tab, upnext is just the que on the transcribe tab"). Up Next is no
+longer a top-level tab -- `MainWindow._tabs` now has exactly three pages
+(Transcribe / Podcasts / Library). The queue lives as a section on the
+Transcribe tab's Intake page, below the logs row and above Recent
+Transcripts.
+
+- **One shared settings row**: `UpNextTab` no longer builds its own
+  model/language/diarize combos. Its constructor now takes three
+  required keyword-only getter callables -- `get_model_size`,
+  `get_language`, `get_diarize` -- and `MainWindow` passes lambdas that
+  read the Intake page's own `model_combo`/`language_combo`/
+  `diarize_checkbox` live, at Start-Queue time. There is now exactly one
+  place to set the model, language, or diarization for either a
+  single-video transcription or a queued run -- they can no longer
+  disagree.
+- **Kept the module/class name** (`ui/up_next_tab.py`, `UpNextTab`)
+  rather than renaming it to match its new role -- it still owns real,
+  nontrivial logic (persistence, the worker thread, the table) that
+  didn't change, and renaming would have touched `build.spec`'s
+  hiddenimports and every reference below for no functional gain. The
+  module docstring now explains the merge for whoever reads it next.
+- **Naming consistency** (satisfies owner item 2's actual complaint,
+  since the auto-start behavior itself was already correct): the
+  queue's "Convert Queue" button is now "Start Queue", echoing "Start
+  transcription" on the same page without claiming to be the same
+  action -- one transcribes `self.video_path`, the other runs the
+  queue.
+- **Entry points updated**: Podcasts' "+ Up Next" button is now
+  "+ Queue"; both `_on_podcast_queue_requested` and `_open_batch_setup`
+  now call a new `MainWindow._show_queue()` (switches `self._tabs` to
+  the Transcribe tab and `self._stack` to the Intake page) instead of
+  switching to a tab that no longer exists.
+- **Known tradeoff, not fixed here**: the queue section lives on the
+  Intake page specifically, not the Studio page -- so if Studio is
+  showing a transcript, checking the queue means clicking "New" first
+  (which doesn't discard the Studio transcript's data, just navigates
+  away from viewing it). Before this merge, Up Next was a sibling tab
+  reachable with one click regardless of what Transcribe's internal
+  Intake/Studio state was. Flagging this in case the owner wants the
+  queue visible from both Intake and Studio later -- not changed now
+  since it wasn't asked for and would mean relocating the
+  model/language/diarize controls too (they currently live only on
+  Intake).
+
+**Verified** with a real offscreen Qt run (`QT_QPA_PLATFORM=offscreen`):
+tab bar is exactly `["Transcribe", "Podcasts", "Library"]`; `up_next_tab`
+is a real descendant of `_intake_page` in the widget tree; it carries no
+`model_combo`/`language_combo`/`diarize_check` of its own; changing the
+Intake page's model combo or diarize checkbox is immediately reflected
+by the queue section's own getters; `_show_queue()` lands on the
+Transcribe tab's Intake page; and an item added via `add_items()` shows
+up in the table.
+
+Task #21 (Library-only reopening -- owner item 4) is tracked separately
+and not done yet.

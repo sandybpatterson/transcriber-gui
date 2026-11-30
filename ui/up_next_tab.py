@@ -1,6 +1,14 @@
-""""Up Next" queue tab: a persistent list of videos/episodes/files to
-transcribe, run one at a time through QueueWorker on a background
-thread.
+"""Queue section embedded in the Transcribe tab's Intake page: a
+persistent list of videos/episodes/files to transcribe, run one at a
+time through QueueWorker on a background thread.
+
+This was originally its own top-level "Up Next" tab; merged into the
+Transcribe tab on 2026-11-30 at the owner's request ("upnext is just the
+queue on the transcribe tab"), so it no longer carries its own
+model/language/diarize row -- it reads the same controls the single-video
+Intake flow uses, passed in as getter callables from MainWindow. The
+class/module name stayed as-is to limit the size of that change (see
+CLAUDE.md); only the UI role changed.
 
 Threading follows the repo's rules (see CLAUDE.md and MainWindow):
 signal handlers are real bound methods with a `self.sender() is
@@ -13,13 +21,12 @@ import json
 import logging
 import uuid
 from pathlib import Path
-from typing import Optional
+from typing import Callable, Optional
 
 from PySide6.QtCore import QSettings, Qt, QThread, QTimer, QUrl, Signal
 from PySide6.QtGui import QDesktopServices
 from PySide6.QtWidgets import (
     QCheckBox,
-    QComboBox,
     QFileDialog,
     QHBoxLayout,
     QHeaderView,
@@ -31,7 +38,6 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from core.engine import LANGUAGES, MODEL_SIZE_LABELS, MODEL_SIZES
 from core.queue_worker import QueueWorker
 
 logger = logging.getLogger(__name__)
@@ -57,8 +63,22 @@ def _format_duration(seconds) -> str:
 class UpNextTab(QWidget):
     queue_changed = Signal()  # emitted after any add/remove/move/status change
 
-    def __init__(self, parent=None, model_size: str = "base", language=None, diarize: bool = False):
+    def __init__(
+        self,
+        parent=None,
+        *,
+        get_model_size: Callable[[], str],
+        get_language: Callable[[], Optional[str]],
+        get_diarize: Callable[[], bool],
+    ):
         super().__init__(parent)
+        # Read live from the Intake page's own model/language/diarize
+        # controls at Start-Queue time, rather than keeping a second,
+        # separate set of the same three controls -- the owner's explicit
+        # "one shared settings row" direction for this merge.
+        self._get_model_size = get_model_size
+        self._get_language = get_language
+        self._get_diarize = get_diarize
         self._settings = QSettings("TranscriberGUI", "TranscriberGUI")
         self._items: list[dict] = []
         # ids queued into the worker on the current/most recent Convert
@@ -75,7 +95,7 @@ class UpNextTab(QWidget):
         self._output_dir = Path(self._settings.value("batch_output_dir", str(DEFAULT_OUTPUT_DIR), type=str))
         self._formats: list[str] = [".txt"]
 
-        self._build_ui(model_size, language, diarize)
+        self._build_ui()
         self._load_queue()
         self._refresh_table()
         self._update_buttons()
@@ -83,33 +103,12 @@ class UpNextTab(QWidget):
     # ------------------------------------------------------------------
     # UI
     # ------------------------------------------------------------------
-    def _build_ui(self, model_size: str, language, diarize: bool) -> None:
+    def _build_ui(self) -> None:
         layout = QVBoxLayout(self)
 
-        defaults_row = QHBoxLayout()
-        defaults_row.addWidget(QLabel("Model:"))
-        self.model_combo = QComboBox()
-        for size in MODEL_SIZES:
-            self.model_combo.addItem(MODEL_SIZE_LABELS.get(size, size), size)
-        self.model_combo.setCurrentIndex(
-            self.model_combo.findData(model_size) if self.model_combo.findData(model_size) >= 0
-            else self.model_combo.findData("base")
-        )
-        defaults_row.addWidget(self.model_combo)
-        defaults_row.addWidget(QLabel("Language:"))
-        self.language_combo = QComboBox()
-        for name in LANGUAGES:
-            self.language_combo.addItem(name)
-        language_name = next(
-            (name for name, code in LANGUAGES.items() if code == language), "Auto-detect"
-        )
-        self.language_combo.setCurrentText(language_name)
-        defaults_row.addWidget(self.language_combo)
-        self.diarize_check = QCheckBox("Identify speakers")
-        self.diarize_check.setChecked(bool(diarize))
-        defaults_row.addWidget(self.diarize_check)
-        defaults_row.addStretch(1)
-        layout.addLayout(defaults_row)
+        # No model/language/diarize row here -- this section shares the
+        # Intake page's own controls (see __init__'s get_model_size /
+        # get_language / get_diarize), read live at Start Queue time.
 
         formats_row = QHBoxLayout()
         formats_row.addWidget(QLabel("Save each transcript as:"))
@@ -148,7 +147,7 @@ class UpNextTab(QWidget):
         self.move_down_button = QPushButton("Move Down")
         self.move_down_button.clicked.connect(self._on_move_down)
         buttons_row.addWidget(self.move_down_button)
-        self.convert_button = QPushButton("Convert Queue")
+        self.convert_button = QPushButton("Start Queue")
         self.convert_button.clicked.connect(self._on_convert_clicked)
         buttons_row.addWidget(self.convert_button)
         self.stop_button = QPushButton("Stop")
@@ -257,10 +256,10 @@ class UpNextTab(QWidget):
             box.setChecked(ext in self._formats)
 
     def _current_model_size(self) -> str:
-        return self.model_combo.currentData() or "base"
+        return self._get_model_size() or "base"
 
     def _current_language(self):
-        return LANGUAGES.get(self.language_combo.currentText())
+        return self._get_language()
 
     # ------------------------------------------------------------------
     # Persistence
@@ -409,7 +408,7 @@ class UpNextTab(QWidget):
             output_dir=str(self._output_dir),
             model_size=self._current_model_size(),
             language=self._current_language(),
-            diarize=self.diarize_check.isChecked(),
+            diarize=self._get_diarize(),
             formats=self._selected_formats(),
         )
         self._thread = QThread()

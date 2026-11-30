@@ -1,10 +1,12 @@
 """Main application window: Scribe Studio tab shell (Transcribe / Podcasts /
-Up Next / Library), file picker, model/language options, transcription, export.
+Library), file picker, model/language options, transcription, export.
 
 The Transcribe tab is a two-state view: an Intake page (drop zone, URL,
-options, recent transcripts) and a Studio page (audio playback, transcript
-table with the speaker strip, export) -- switched automatically when a
-transcription starts or a saved transcript opens.
+options, the queue section, recent transcripts) and a Studio page (audio
+playback, transcript table with the speaker strip, export) -- switched
+automatically when a transcription starts or a saved transcript opens.
+Up Next was a separate top-level tab until 2026-11-30, when it was merged
+in as the Intake page's queue section (see _build_intake_page).
 """
 from __future__ import annotations
 
@@ -171,9 +173,10 @@ class MainWindow(QMainWindow):
         # worker finishes/fails/cancels. None means "not running a batch"
         # -- every batch-aware handler below checks this first so the
         # normal single-video flow (the common case) stays completely
-        # unaffected when it's None. (The Up Next tab is the queue UI now;
-        # _start_batch is kept for the old path but no longer invoked by
-        # the batch button -- see _open_batch_setup.)
+        # unaffected when it's None. (The queue section on the Transcribe
+        # tab's Intake page is the queue UI now; _start_batch is kept for
+        # the old path but no longer invoked by the batch button -- see
+        # _open_batch_setup.)
         self._batch_queue: Optional[list[dict]] = None
         self._batch_index: int = 0
         self._batch_output_dir: Optional[Path] = None
@@ -227,8 +230,8 @@ class MainWindow(QMainWindow):
         # which stops that the same way.
         if self._channel_dialog is not None:
             self._channel_dialog.close()
-        # Same for the Up Next conversion queue and any podcast feed
-        # hydration in flight -- both own their threads the same way.
+        # Same for the queue section's conversion run and any podcast
+        # feed hydration in flight -- both own their threads the same way.
         if self.up_next_tab.is_busy():
             self.up_next_tab.stop()
         self.podcasts_tab.stop_background_work()
@@ -253,21 +256,16 @@ class MainWindow(QMainWindow):
         self._tabs = QTabWidget()
         central_layout.addWidget(self._tabs)
 
-        transcribe_tab = self._build_transcribe_tab()
-        self._tabs.addTab(transcribe_tab, "Transcribe")
+        # Kept as an attribute (not just a local) so _show_queue() can
+        # switch back to it regardless of which other tab is active --
+        # the Up Next tab was merged into this one on 2026-11-30, see
+        # _build_intake_page.
+        self._transcribe_tab = self._build_transcribe_tab()
+        self._tabs.addTab(self._transcribe_tab, "Transcribe")
 
         self.podcasts_tab = PodcastsTab(self)
         self.podcasts_tab.queue_requested.connect(self._on_podcast_queue_requested)
         self._tabs.addTab(self.podcasts_tab, "Podcasts")
-
-        self.up_next_tab = UpNextTab(
-            self,
-            model_size=self.model_combo.currentData(),
-            language=LANGUAGES.get(self.language_combo.currentText()),
-            diarize=self.diarize_checkbox.isChecked(),
-        )
-        self.up_next_tab.queue_changed.connect(self._on_up_next_changed)
-        self._tabs.addTab(self.up_next_tab, "Up Next")
 
         self.library_tab = LibraryTab(self)
         self.library_tab.open_transcript_requested.connect(self._open_library_entry)
@@ -441,6 +439,27 @@ class MainWindow(QMainWindow):
         layout.addWidget(self.logs_status_label)
         self._refresh_logs_status()
 
+        # Up Next merged in here as this tab's queue section on
+        # 2026-11-30 (owner's direction: "upnext is just the que on the
+        # transcribe tab") -- it reads model/language/diarize from the
+        # three controls above instead of carrying its own second copy
+        # of them, which is the "one shared settings row" part of that
+        # direction. Queuing from Podcasts or "Transcribe multiple URLs"
+        # switches here via _show_queue().
+        queue_label = QLabel("Queue")
+        font = queue_label.font()
+        font.setBold(True)
+        queue_label.setFont(font)
+        layout.addWidget(queue_label)
+        self.up_next_tab = UpNextTab(
+            self,
+            get_model_size=lambda: self.model_combo.currentData(),
+            get_language=lambda: LANGUAGES.get(self.language_combo.currentText()),
+            get_diarize=lambda: self.diarize_checkbox.isChecked(),
+        )
+        self.up_next_tab.queue_changed.connect(self._on_up_next_changed)
+        layout.addWidget(self.up_next_tab, stretch=1)
+
         layout.addWidget(QLabel("Recent transcripts"))
         self.recent_list = QListWidget()
         self.recent_list.itemDoubleClicked.connect(self._on_recent_double_clicked)
@@ -564,15 +583,23 @@ class MainWindow(QMainWindow):
             _logger.exception("Could not save Studio edit back to %s", self._open_library_path)
         self.library_tab.refresh()
 
+    def _show_queue(self) -> None:
+        """Switch to the Transcribe tab's Intake page, where the queue
+        section lives. Doesn't disturb the Studio page's own state if
+        it's showing a transcript -- the user can still get back to it
+        without losing it, just not while looking at the queue."""
+        self._tabs.setCurrentWidget(self._transcribe_tab)
+        self._stack.setCurrentWidget(self._intake_page)
+
     def _on_podcast_queue_requested(self, items) -> None:
         # Episodes without an audio file (a feed entry with no enclosure)
         # cannot be transcribed -- skip them instead of queueing a
-        # failure, and say so on the Up Next tab.
+        # failure, and say so on the queue section.
         usable = [it for it in items if (it.get("audio_url_or_path") or "").strip()]
         dropped = len(items) - len(usable)
         if usable:
             self.up_next_tab.add_items(usable)
-            self._tabs.setCurrentWidget(self.up_next_tab)
+            self._show_queue()
         if dropped:
             self.up_next_tab.status_label.setText(
                 f"{dropped} episode(s) have no audio file to transcribe and were skipped."
@@ -786,17 +813,18 @@ class MainWindow(QMainWindow):
         self._channel_dialog.activateWindow()
 
     # ------------------------------------------------------------------
-    # Batch (multiple pasted URLs) -- now queued on the Up Next tab
+    # Batch (multiple pasted URLs) -- now queued on the queue section
     # ------------------------------------------------------------------
     def _open_batch_setup(self) -> None:
         from ui.batch_setup_dialog import BatchSetupDialog
 
         dialog = BatchSetupDialog(self)
         if dialog.exec() and dialog.queue:
-            # The Up Next tab is the queue UI now: hand the confirmed
-            # queue there (same playlist expansion, title lookup, formats
-            # and output folder the dialog already collected) instead of
-            # running it through the old one-at-a-time main-window path.
+            # The Transcribe tab's queue section is the queue UI now:
+            # hand the confirmed queue there (same playlist expansion,
+            # title lookup, formats and output folder the dialog already
+            # collected) instead of running it through the old
+            # one-at-a-time main-window path.
             queue_items = [
                 {
                     "id": uuid.uuid4().hex,
@@ -814,7 +842,7 @@ class MainWindow(QMainWindow):
                 for item in dialog.queue
             ]
             self.up_next_tab.add_items(queue_items, output_dir=dialog.output_dir, formats=dialog.formats)
-            self._tabs.setCurrentWidget(self.up_next_tab)
+            self._show_queue()
 
     def _start_batch(self, queue: list[dict], output_dir: Path, formats: Optional[list[str]] = None) -> None:
         if self._worker is not None:

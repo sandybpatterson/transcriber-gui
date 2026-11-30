@@ -89,7 +89,8 @@ def _newest_first(episodes: list[Episode]) -> list[Episode]:
 
 
 def _make_queue_item(episode: Episode, show_title: str) -> dict:
-    """One queue-item dict in the shared contract shape (see Up Next)."""
+    """One queue-item dict in the shared contract shape (see the queue
+    section on the Transcribe tab's Intake page, ui/up_next_tab.py)."""
     return {
         "id": uuid.uuid4().hex,
         "source_type": "episode",
@@ -135,7 +136,7 @@ class FeedHydrationWorker(QObject):
 
 
 class PodcastsTab(QWidget):
-    queue_requested = Signal(list)  # list of queue-item dicts, for Up Next
+    queue_requested = Signal(list)  # list of queue-item dicts, for the Transcribe tab's queue section
 
     def __init__(self, parent=None):
         super().__init__(parent)
@@ -222,7 +223,7 @@ class PodcastsTab(QWidget):
             self._preview_button.setEnabled(False)
             self._preview_button.setToolTip("Audio preview needs QtMultimedia.")
         episode_buttons.addWidget(self._preview_button)
-        self._queue_button = QPushButton("+ Up Next")
+        self._queue_button = QPushButton("+ Queue")
         self._queue_button.clicked.connect(self._on_queue_selected_clicked)
         episode_buttons.addWidget(self._queue_button)
         self._queue_latest_button = QPushButton("Queue Latest 3")
