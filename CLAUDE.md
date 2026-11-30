@@ -878,9 +878,54 @@ repro:
   live: disabled on an empty library, disabled with entries but no
   selection, enabled the moment a row is selected.
 
-Remaining one-liners (queue progress percent/count, the "Watch YouTube
-Channels" label, the pre-1970 date crash) and the tab merge (items 3-4
-above) are tracked separately below as they're picked up.
+The remaining three one-liners (queue progress percent/count, the "Watch
+YouTube Channels" label, the pre-1970 date crash) are fixed below. The
+tab-merge and reopen-consolidation items are tracked separately as their
+own tasks, per the owner's direction further down.
+
+---
+
+## Last 3 one-liners fixed (November 30, 2026)
+
+- **Queue has no sense of overall progress**: Up Next's status line used
+  to just show "Transcribing..." for every item in a batch with no way to
+  tell item 1 of 10 from item 9 of 10. `UpNextTab` now tracks
+  `_current_run_total`/`_current_run_position` (set when Convert is
+  pressed, incremented as each queued item starts) and prefixes every
+  progress message with `Item N/M:`. Reset to 0 when the run's summary is
+  shown, so a later one-off message (outside a run) doesn't carry a stale
+  prefix. Verified live with a real 3-item queue: progress text was
+  exactly `Item 1/3: Transcribing...`, `Item 2/3: Transcribing...`,
+  `Item 3/3: Transcribing...`.
+- **"Watch YouTube Channels" implied an automatic background watcher**:
+  it's manual-only -- a check only ever runs when the button inside is
+  pressed, nothing is scheduled. Renamed the main-window button to "Check
+  YouTube Channels..." with a tooltip spelling that out, renamed the
+  dialog's window title to "YouTube Channel Checker," and rewrote the
+  dialog's intro text (which is what actually planted the wrong
+  impression -- it said new videos "will ever be transcribed
+  automatically") to state plainly that checks are manual only and that
+  transcripts save as plain `.txt` files, not into the Library. Left the
+  internal module/class names (`core/channel_watcher.py`,
+  `ChannelWatcher`) alone -- this was a user-facing-copy fix, not a
+  rename of the feature.
+- **Pre-1970 episode dates crash on Windows**: `_pub_date_key` used
+  `dt.timestamp()` to get sortable epoch seconds for an episode's
+  `pub_date`. On Windows, `datetime.timestamp()` goes through the
+  platform C library, which raises `OSError` for any date before 1970 --
+  hits real old-time-radio archive feeds. Replaced with
+  `(dt - _EPOCH).total_seconds()`, which the Python docs note is
+  equivalent for an aware datetime but is pure arithmetic with no
+  platform call and no pre-1970 limitation. Verified: identical results
+  to the old method across several ordinary dates (2024, a naive 2000
+  date, 1980), a real pre-1970 date (1938-10-30) computes with no error,
+  and a mixed Modern/Old-Time-Radio/Undated sort still comes out in the
+  right order.
+
+All 7 of the "also found" one-liners approved for this pass are now
+fixed. Next up, per the owner's explicit direction already recorded
+above: merging Up Next into the Transcribe tab as its queue section, and
+consolidating all transcript-reopening to the Library tab alone.
 
 ---
 

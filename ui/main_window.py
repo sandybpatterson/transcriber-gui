@@ -346,7 +346,10 @@ class MainWindow(QMainWindow):
         batch_button = QPushButton("Transcribe multiple URLs...")
         batch_button.clicked.connect(self._open_batch_setup)
         channels_row.addWidget(batch_button)
-        watch_channels_button = QPushButton("Watch YouTube Channels...")
+        watch_channels_button = QPushButton("Check YouTube Channels...")
+        watch_channels_button.setToolTip(
+            "Manual only -- checks run when you press the button inside, never on a schedule."
+        )
         watch_channels_button.clicked.connect(self._open_channel_manager)
         channels_row.addWidget(watch_channels_button)
         layout.addLayout(channels_row)

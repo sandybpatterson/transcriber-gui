@@ -51,7 +51,7 @@ class ChannelManagerDialog(QDialog):
         hf_token: Optional[str],
     ):
         super().__init__(parent)
-        self.setWindowTitle("YouTube Channel Watcher")
+        self.setWindowTitle("YouTube Channel Checker")
         self.resize(560, 480)
         self._model_size = model_size
         self._language = language
@@ -109,10 +109,14 @@ class ChannelManagerDialog(QDialog):
 
         intro = QLabel(
             "Adding a channel records its current videos as a baseline -- only "
-            "videos published after that point will ever be transcribed "
-            "automatically, so a long-running show's back catalog is never "
-            "processed all at once. Double-click a channel to see exactly "
-            "which videos it's tracking, and optionally re-run one of them."
+            "videos published after that point are ever picked up, so a "
+            "long-running show's back catalog is never processed all at "
+            "once. Checks only happen when you press \"Check for new "
+            "episodes now\" below -- nothing runs on its own in the "
+            "background or on a schedule. Double-click a channel to see "
+            "exactly which videos it's tracking, and optionally re-run one "
+            "of them. Transcripts save as plain .txt files in the folder "
+            "below, not into the searchable Library."
         )
         intro.setWordWrap(True)
         management_layout.addWidget(intro)

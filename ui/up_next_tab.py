@@ -65,6 +65,11 @@ class UpNextTab(QWidget):
         # press, so the finish summary can report just this run instead of
         # every "done"/"failed" item ever left sitting in the list.
         self._last_run_ids: set[str] = set()
+        # "item N of M" context for the status line -- previously just one
+        # overwriting message ("Transcribing...") with no sense of overall
+        # progress through the queue.
+        self._current_run_total = 0
+        self._current_run_position = 0
         self._worker: Optional[QueueWorker] = None
         self._thread: Optional[QThread] = None
         self._output_dir = Path(self._settings.value("batch_output_dir", str(DEFAULT_OUTPUT_DIR), type=str))
@@ -396,6 +401,8 @@ class UpNextTab(QWidget):
             return
         logger.info("Up Next: converting %d item(s)", len(queued))
         self._last_run_ids = {item["id"] for item in queued}
+        self._current_run_total = len(queued)
+        self._current_run_position = 0
 
         self._worker = QueueWorker(
             queued,
@@ -451,6 +458,8 @@ class UpNextTab(QWidget):
         if item is None:
             return
         item["status"] = "running"
+        if item_id in self._last_run_ids:
+            self._current_run_position += 1
         self._refresh_table()
         self._update_buttons()
         self._persist_queue()
@@ -459,6 +468,8 @@ class UpNextTab(QWidget):
     def _on_item_progress(self, item_id: str, message: str) -> None:
         if self.sender() is not self._worker:
             return
+        if self._current_run_total:
+            message = f"Item {self._current_run_position}/{self._current_run_total}: {message}"
         self.status_label.setText(message)
 
     def _on_item_finished(self, item_id: str, transcript_path: str, segments) -> None:
@@ -547,6 +558,7 @@ class UpNextTab(QWidget):
         failed = sum(1 for item in this_run if item.get("status") == "failed")
         logger.info("Up Next: run finished (%d done, %d skipped, %d failed)", done, skipped, failed)
         self.status_label.setText(f"Up Next complete: {done} done, {skipped} skipped, {failed} failed.")
+        self._current_run_total = 0  # no run in progress -- a later message shouldn't carry an "item N/M" prefix
         self._persist_queue()
         self._refresh_table()
         self._update_buttons()

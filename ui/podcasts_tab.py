@@ -14,7 +14,7 @@ from __future__ import annotations
 import logging
 import time
 import uuid
-from datetime import timezone
+from datetime import datetime, timezone
 from typing import Optional
 
 from PySide6.QtCore import QObject, QSettings, Qt, QThread, QUrl, Signal
@@ -58,18 +58,29 @@ def _format_duration(seconds) -> str:
     return f"{minutes:d}:{secs:02d}"
 
 
+_EPOCH = datetime(1970, 1, 1, tzinfo=timezone.utc)
+
+
 def _pub_date_key(episode: Episode) -> float:
     """Sortable epoch seconds for an episode's pub_date.
 
     Undated episodes sort last (``-inf``); naive datetimes are read
     as UTC so aware/naive dates never raise on comparison.
+
+    Computed as ``(dt - epoch).total_seconds()`` rather than
+    ``dt.timestamp()`` -- the docs for ``timestamp()`` note this is what
+    it's equivalent to for an aware datetime, but ``timestamp()`` itself
+    goes through the platform C library, which on Windows raises OSError
+    for any pre-1970 date (old-time-radio archive feeds hit this). Plain
+    timedelta subtraction is pure arithmetic -- no platform call, no
+    pre-1970 limitation, same result for every date that already worked.
     """
     if episode.pub_date is None:
         return float("-inf")
     dt = episode.pub_date
     if dt.tzinfo is None:
         dt = dt.replace(tzinfo=timezone.utc)
-    return dt.timestamp()
+    return (dt - _EPOCH).total_seconds()
 
 
 def _newest_first(episodes: list[Episode]) -> list[Episode]:
