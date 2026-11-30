@@ -91,6 +91,7 @@ class UpNextTab(QWidget):
         self._current_run_position = 0
         self._worker: Optional[QueueWorker] = None
         self._thread: Optional[QThread] = None
+        self._paused = False  # user pressed Pause; cleared on Resume or queue end
         self._output_dir = Path(self._settings.value("batch_output_dir", str(DEFAULT_OUTPUT_DIR), type=str))
         self._formats: list[str] = [".txt"]
 
@@ -162,6 +163,15 @@ class UpNextTab(QWidget):
         self.stop_button.clicked.connect(self.stop)
         self.stop_button.setVisible(False)
         buttons_row.addWidget(self.stop_button)
+        self.pause_button = QPushButton("Pause")
+        self.pause_button.setToolTip(
+            "Pause the queue between items. The item now transcribing "
+            "finishes first -- pause takes effect before the next item "
+            "starts, never mid-item."
+        )
+        self.pause_button.clicked.connect(self._on_pause_clicked)
+        self.pause_button.setVisible(False)
+        buttons_row.addWidget(self.pause_button)
         self.retry_button = QPushButton("Retry")
         self.retry_button.clicked.connect(self._on_retry)
         buttons_row.addWidget(self.retry_button)
@@ -254,6 +264,38 @@ class UpNextTab(QWidget):
         QTimer.singleShot(
             2500, lambda: self._force_stop_if_still_running(watched_thread, watched_worker)
         )
+
+    def _on_pause_clicked(self) -> None:
+        if self._worker is None:
+            return
+        if self._paused:
+            # Resume: the worker's wait loop sees the cleared flag and
+            # carries on with the next item. The button swaps back
+            # immediately so a second press can't double-resume; the
+            # status line is overwritten by the next item's progress.
+            self._paused = False
+            self.pause_button.setText("Pause")
+            self._worker.request_resume()
+            logger.info("Up Next: queue resumed by user")
+        else:
+            # Pause: takes effect at the next item boundary -- the item
+            # now transcribing finishes first. The worker's paused
+            # signal sets the status line once it actually stops; the
+            # button swaps now so the user can change their mind before
+            # the boundary is reached.
+            self._paused = True
+            self.pause_button.setText("Resume")
+            self._worker.request_pause()
+            logger.info("Up Next: queue pause requested by user")
+
+    def _on_worker_paused(self) -> None:
+        if self.sender() is not self._worker:
+            return
+        if not self._paused:
+            # User hit Resume before the worker reached the boundary --
+            # the wait never happened, so there is nothing to report.
+            return
+        self.status_label.setText("Paused — press Resume to continue.")
 
     def output_dir(self) -> Path:
         return self._output_dir
@@ -358,6 +400,8 @@ class UpNextTab(QWidget):
         self.remove_button.setEnabled(not busy and has_selection)
         self.stop_button.setVisible(busy)
         self.stop_button.setEnabled(busy)
+        self.pause_button.setVisible(busy)
+        self.pause_button.setEnabled(busy)
         self.retry_button.setEnabled(not busy and has_failed)
         self.clear_button.setEnabled(not busy and has_completed)
 
@@ -462,6 +506,7 @@ class UpNextTab(QWidget):
         worker.item_skipped.connect(self._on_item_skipped)
         worker.finished.connect(self._on_queue_finished)
         worker.cancelled.connect(self._on_queue_cancelled)
+        worker.paused.connect(self._on_worker_paused)
         # These only tell the worker's own thread to quit -- harmless
         # even if stale, and bound to this specific thread regardless.
         worker.finished.connect(thread.quit)
@@ -642,6 +687,10 @@ class UpNextTab(QWidget):
     def _detach_thread(self, delete: bool) -> None:
         self.stop_button.setVisible(False)
         self.stop_button.setEnabled(True)
+        self.pause_button.setVisible(False)
+        self.pause_button.setEnabled(True)
+        self.pause_button.setText("Pause")
+        self._paused = False
         # Only delete the Qt objects once we know the thread actually
         # stopped -- deleting a QThread that is still executing is
         # undefined behavior. If it never stopped, drop the Python
