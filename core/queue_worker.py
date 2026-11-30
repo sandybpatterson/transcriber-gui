@@ -5,6 +5,17 @@ core/channel_processor.py): the worker only ever emits signals, never
 touches widgets, and stops at checkpoints when request_cancel() is
 called. One bad item fails on its own and the queue carries on; only a
 user cancel stops the whole queue.
+
+Partial-transcript safety net (added 2026-11-30): unlike the single-video
+flow in ui/main_window.py, which autosaves after every segment, this
+worker used to write nothing to disk until an item's transcription
+finished completely -- a crash, force-quit, or power loss partway
+through a long item (exactly the scenario an unattended overnight queue
+run exists for) lost everything transcribed for that item, not just the
+one in flight. _process_one now writes the whole-so-far transcript to a
+sibling "<stem>.partial.txt" after every segment (see on_segment below),
+deleted once the real export succeeds, left behind as a recoverable
+breadcrumb otherwise.
 """
 from __future__ import annotations
 
@@ -82,6 +93,11 @@ class QueueWorker(QObject):
         self.hf_token = hf_token
         self.formats = list(formats) if formats else [".txt"]
         self._cancel_requested = False
+        # Set by _process_one once the item currently running starts
+        # transcribing, so run()'s except block can mention a surviving
+        # partial transcript in the failure message. Only ever touched
+        # from this worker's own thread -- no locking needed.
+        self._current_partial_path: Optional[Path] = None
 
     def request_cancel(self) -> None:
         self._cancel_requested = True
@@ -101,6 +117,7 @@ class QueueWorker(QObject):
                 item_id = item["id"]
                 self.item_started.emit(item_id)
                 item["status"] = "running"
+                self._current_partial_path = None
                 self.log.emit(f"Processing: {item.get('title') or item_id}")
                 try:
                     result = self._process_one(item)
@@ -116,9 +133,16 @@ class QueueWorker(QObject):
                     raise
                 except Exception as exc:  # noqa: BLE001 - one bad item must not stop the queue
                     logger.exception("Failed processing queue item %s", item_id)
+                    error_message = str(exc)
+                    partial = self._current_partial_path
+                    if partial is not None and partial.exists():
+                        error_message = f"{error_message} (partial transcript saved: {partial})"
+                        logger.info(
+                            "Queue item %s failed but a partial transcript survives: %s", item_id, partial
+                        )
                     item["status"] = "failed"
-                    item["error"] = str(exc)
-                    self.item_failed.emit(item_id, str(exc))
+                    item["error"] = error_message
+                    self.item_failed.emit(item_id, error_message)
             self.log.emit("Queue complete.")
             self.finished.emit()
         except TranscriptionCancelled:
@@ -152,6 +176,25 @@ class QueueWorker(QObject):
 
         def progress(message: str) -> None:
             self.item_progress.emit(item_id, message)
+
+        # See the module docstring: this is the crash-resilience net for
+        # a long transcription. partial_segments accumulates as segments
+        # arrive; on_segment rewrites the whole file each time, same
+        # trade-off MainWindow._on_segment_ready already makes for the
+        # single-video flow ("transcripts are small enough that this
+        # stays cheap"). Harmless to set up even on an item that ends up
+        # using captions instead (on_segment is simply never called, and
+        # _cleanup_partial's unlink(missing_ok=True) no-ops).
+        partial_path = self.output_dir / f"{stem}.partial.txt"
+        self._current_partial_path = partial_path
+        partial_segments: list = []
+
+        def on_segment(segment) -> None:
+            partial_segments.append(segment)
+            try:
+                export_txt(partial_segments, str(partial_path))
+            except OSError:
+                pass
 
         segments = None
         effective_model_size = self.model_size
@@ -203,6 +246,7 @@ class QueueWorker(QObject):
                     audio_path,
                     model_size=effective_model_size,
                     language=effective_language,
+                    on_segment=on_segment,
                     on_progress=progress,
                 )
                 self._check_cancelled()
@@ -234,7 +278,19 @@ class QueueWorker(QObject):
                     except OSError:
                         pass
 
-        return self._save_segments(item, stem, segments)
+        result = self._save_segments(item, stem, segments)
+        self._cleanup_partial(partial_path)
+        return result
+
+    def _cleanup_partial(self, partial_path: Path) -> None:
+        """Removes a completed item's partial-transcript breadcrumb --
+        the real export just succeeded, so it's redundant. Left in place
+        on any path that doesn't reach this call (failure, cancel, crash)."""
+        self._current_partial_path = None
+        try:
+            partial_path.unlink(missing_ok=True)
+        except OSError:
+            logger.warning("Could not remove partial transcript %s", partial_path)
 
     def _save_segments(self, item: dict, stem: str, segments) -> tuple[str, list]:
         self.output_dir.mkdir(parents=True, exist_ok=True)

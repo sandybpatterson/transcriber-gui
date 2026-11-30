@@ -1081,3 +1081,58 @@ This closes out both items from the owner's architectural direction
 the known tradeoff flagged above -- the queue section isn't visible
 while Studio is showing a transcript -- which wasn't asked for and is
 left for the owner to weigh in on.
+
+---
+
+## Queue crash resilience: partial transcripts (November 30, 2026)
+
+Picked as the single most important thing left to do, even though it
+wasn't on this session's own list -- it's "approved follow-up #2" from
+the prework notes further up, independently confirmed by reading
+`core/queue_worker.py` directly: `_save_segments` only ever wrote to
+disk once, at the very end of an item, after `transcribe_audio`/
+`diarize_audio` fully returned. The single-video flow in
+`ui/main_window.py` already autosaves after every segment
+(`_on_segment_ready`); the queue never did. A crash, force-quit, or
+power loss partway through a long item -- exactly the scenario an
+unattended overnight queue run exists for -- used to lose everything
+transcribed for that item, with nothing recoverable.
+
+**Fix, in `core/queue_worker.py`:**
+- `_process_one` now computes `<stem>.partial.txt` in the output folder
+  before starting transcription, and passes a new `on_segment` callback
+  into `transcribe_audio` (that function already supported one --
+  `TranscriptionWorker` uses it for the exact same reason -- the queue
+  worker just never passed one). The callback accumulates segments and
+  rewrites the whole partial file on every single segment, the same
+  full-rewrite tradeoff `_on_segment_ready` already makes ("transcripts
+  are small enough that this stays cheap").
+- On a normal successful save, `_cleanup_partial` deletes the partial
+  file -- it's redundant once the real export exists.
+- On a caught, clean failure (bad token, network error, etc.),
+  `run()`'s except block now checks whether a partial survived and, if
+  so, appends `(partial transcript saved: <path>)` to the error message
+  that already shows up in the table's Status column and the summary
+  dialog -- so the user doesn't have to go spelunking in the output
+  folder to find it.
+- On a cancel or a hard crash, nothing extra runs (there's no code left
+  to run in a hard crash) -- the partial file sitting on disk already
+  *is* the whole mechanism. That's deliberate: this is a safety net
+  written incrementally as a side effect of transcribing, not something
+  that depends on any cleanup code executing afterward.
+
+**Verified** with a real (non-Qt-threaded, direct `run()` call) test
+against the actual `QueueWorker`, monkeypatching `extract_audio`/
+`transcribe_audio` to control the scenario precisely:
+1. A transcription that calls `on_segment` twice with real `Segment`
+   objects and then raises mid-run: `item_failed`'s message mentions
+   the partial transcript, and the `.partial.txt` file on disk
+   contains both segments that were transcribed before the failure.
+2. A normal successful run: `item_finished` fires, the real `.txt` is
+   saved, and the `.partial.txt` is gone (cleaned up).
+
+Not done, and not asked for yet: the single-video flow doesn't need
+this (already autosaves), and there's no UI surfacing of "a partial
+transcript exists from a previous crash" beyond the error-message
+breadcrumb above -- no scan-on-startup, no "resume from partial"
+feature. Flagging in case the owner wants that built out later.
