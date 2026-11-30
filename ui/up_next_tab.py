@@ -23,8 +23,7 @@ import uuid
 from pathlib import Path
 from typing import Callable, Optional
 
-from PySide6.QtCore import QSettings, Qt, QThread, QTimer, QUrl, Signal
-from PySide6.QtGui import QDesktopServices
+from PySide6.QtCore import QSettings, Qt, QThread, QTimer, Signal
 from PySide6.QtWidgets import (
     QCheckBox,
     QFileDialog,
@@ -160,9 +159,11 @@ class UpNextTab(QWidget):
         self.clear_button = QPushButton("Clear Completed")
         self.clear_button.clicked.connect(self._on_clear_completed)
         buttons_row.addWidget(self.clear_button)
-        self.open_button = QPushButton("Open Transcript")
-        self.open_button.clicked.connect(self._on_open_transcript)
-        buttons_row.addWidget(self.open_button)
+        # No "Open Transcript" button here anymore -- reopening a saved
+        # transcript happens only from the Library tab now (owner
+        # direction, 2026-11-30: "Just Library -- one place"). A
+        # finished queue item's transcript still gets a Library sidecar
+        # (see _on_item_finished), so it's reachable there.
         buttons_row.addStretch(1)
         layout.addLayout(buttons_row)
 
@@ -305,12 +306,6 @@ class UpNextTab(QWidget):
                 return item
         return None
 
-    def _selected_item(self) -> Optional[dict]:
-        row = self.table.currentRow()
-        if 0 <= row < len(self._items):
-            return self._items[row]
-        return None
-
     def _update_buttons(self) -> None:
         busy = self.is_busy()
         has_queued = any(item.get("status") == "queued" for item in self._items)
@@ -325,10 +320,6 @@ class UpNextTab(QWidget):
         self.stop_button.setEnabled(busy)
         self.retry_button.setEnabled(not busy and has_failed)
         self.clear_button.setEnabled(not busy and has_completed)
-        selected = self._selected_item()
-        self.open_button.setEnabled(
-            bool(selected) and selected.get("status") == "done"
-        )
 
     # ------------------------------------------------------------------
     # Queue controls
@@ -376,17 +367,6 @@ class UpNextTab(QWidget):
             self._refresh_table()
             self._update_buttons()
             self.queue_changed.emit()
-
-    def _on_open_transcript(self) -> None:
-        item = self._selected_item()
-        if item is None:
-            return
-        path = item.get("transcript_path")
-        if path:
-            QDesktopServices.openUrl(QUrl.fromLocalFile(path))
-        else:
-            # No transcript file recorded -- show the folder instead.
-            QDesktopServices.openUrl(QUrl.fromLocalFile(str(self._output_dir)))
 
     # ------------------------------------------------------------------
     # Running the queue

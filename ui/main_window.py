@@ -2,11 +2,13 @@
 Library), file picker, model/language options, transcription, export.
 
 The Transcribe tab is a two-state view: an Intake page (drop zone, URL,
-options, the queue section, recent transcripts) and a Studio page (audio
-playback, transcript table with the speaker strip, export) -- switched
-automatically when a transcription starts or a saved transcript opens.
-Up Next was a separate top-level tab until 2026-11-30, when it was merged
-in as the Intake page's queue section (see _build_intake_page).
+options, the queue section) and a Studio page (audio playback, transcript
+table with the speaker strip, export) -- switched automatically when a
+transcription starts or a saved transcript opens. Up Next was a separate
+top-level tab until 2026-11-30, when it was merged in as the Intake
+page's queue section (see _build_intake_page). Reopening a saved
+transcript happens only from the Library tab -- there is no second,
+duplicate way to do it from here.
 """
 from __future__ import annotations
 
@@ -25,8 +27,6 @@ from PySide6.QtWidgets import (
     QHBoxLayout,
     QLabel,
     QLineEdit,
-    QListWidget,
-    QListWidgetItem,
     QMainWindow,
     QMessageBox,
     QProgressBar,
@@ -60,7 +60,6 @@ from core.engine import (
     url_fallback_name,
 )
 from core.library import (
-    list_library_entries,
     overwrite_library_entry,
     save_to_library,
     segments_from_entry,
@@ -460,12 +459,6 @@ class MainWindow(QMainWindow):
         self.up_next_tab.queue_changed.connect(self._on_up_next_changed)
         layout.addWidget(self.up_next_tab, stretch=1)
 
-        layout.addWidget(QLabel("Recent transcripts"))
-        self.recent_list = QListWidget()
-        self.recent_list.itemDoubleClicked.connect(self._on_recent_double_clicked)
-        layout.addWidget(self.recent_list, stretch=1)
-        self._refresh_recent_list()
-
         return page
 
     def _build_studio_page(self) -> QWidget:
@@ -529,21 +522,6 @@ class MainWindow(QMainWindow):
         self._stop_player()
         self._open_library_path = None
         self._stack.setCurrentWidget(self._intake_page)
-        self._refresh_recent_list()
-
-    def _refresh_recent_list(self) -> None:
-        self.recent_list.clear()
-        for entry in list_library_entries()[:10]:
-            created = entry.get("created") or ""
-            label = f"{entry.get('title') or 'Transcript'} — {created[:10]}" if created else entry.get("title") or "Transcript"
-            item = QListWidgetItem(label)
-            item.setData(Qt.ItemDataRole.UserRole, entry)
-            self.recent_list.addItem(item)
-
-    def _on_recent_double_clicked(self, item: QListWidgetItem) -> None:
-        entry = item.data(Qt.ItemDataRole.UserRole)
-        if isinstance(entry, dict):
-            self._open_library_entry(entry)
 
     def _open_library_entry(self, entry: dict) -> None:
         """Load a saved transcript from the Library into the Studio."""
@@ -609,7 +587,6 @@ class MainWindow(QMainWindow):
         # A queue item finished (or was added/removed): the Library may
         # have a new sidecar to show.
         self.library_tab.refresh()
-        self._refresh_recent_list()
 
     # ------------------------------------------------------------------
     # Studio audio playback (local files only)
@@ -1215,7 +1192,6 @@ class MainWindow(QMainWindow):
         except Exception:  # noqa: BLE001 - library is non-essential
             pass
         self.library_tab.refresh()
-        self._refresh_recent_list()
         self.status_label.setText(f"Done — {len(segments)} segments.")
         self._set_export_enabled(bool(segments))
 

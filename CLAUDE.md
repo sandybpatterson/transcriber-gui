@@ -1037,3 +1037,47 @@ up in the table.
 
 Task #21 (Library-only reopening -- owner item 4) is tracked separately
 and not done yet.
+
+---
+
+## Transcript reopening consolidated to the Library tab only (November 30, 2026)
+
+Carries out item 4 of the owner direction above ("Just Library -- one
+place"). There is now exactly one way to reopen a saved transcript in
+the whole app: the Library tab.
+
+- **Removed the Intake page's "Recent transcripts" list** entirely --
+  the `QListWidget`, its double-click handler
+  (`_on_recent_double_clicked`), and `_refresh_recent_list()` (along with
+  every call to it: on showing Intake, after a single transcription
+  finishes, after a queue item changes). It was a second, narrower
+  version of what the Library tab already does in full (search, export,
+  delete), just capped at the 10 most recent entries.
+- **Removed the queue section's "Open Transcript" button** and its
+  handler `_on_open_transcript` (which also dropped `_selected_item()`,
+  left with no other caller once that handler was gone). A finished
+  queue item already gets a Library sidecar (`_on_item_finished` in
+  `up_next_tab.py`, unchanged), so its transcript was always reachable
+  from the Library tab too -- this just removes the second, narrower
+  path to the same file.
+- Cleaned up now-unused imports left behind by both removals:
+  `QListWidget`/`QListWidgetItem` and the `list_library_entries` import
+  in `main_window.py`; `QDesktopServices`/`QUrl` in `up_next_tab.py`.
+- `MainWindow`'s and `UpNextTab`'s module docstrings updated to say
+  reopening is Library-only now, so this doesn't get silently
+  reintroduced by someone reading old comments.
+
+**Verified** with a real offscreen Qt run: `MainWindow` has no
+`recent_list`/`_refresh_recent_list`/`_on_recent_double_clicked`; the
+queue section has no `open_button`/`_on_open_transcript`/
+`_selected_item`; the Library tab's own `open_transcript_requested`
+signal is still wired exactly as before; and the rest of the window
+(tabs, queue section, Start Queue button) still builds and works,
+confirmed by re-running the prior merge-verification script
+unchanged.
+
+This closes out both items from the owner's architectural direction
+(tasks #20 and #21). The only outstanding item from that whole pass is
+the known tradeoff flagged above -- the queue section isn't visible
+while Studio is showing a transcript -- which wasn't asked for and is
+left for the owner to weigh in on.
