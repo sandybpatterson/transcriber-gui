@@ -155,6 +155,21 @@ class PodcastsTab(QWidget):
         self._hydration_started: Optional[float] = None  # time.monotonic(), for logging
         self._worker: Optional[FeedHydrationWorker] = None
         self._thread: Optional[QThread] = None
+        # A hydration is running: _refresh_show_list() is deferred until
+        # it finishes, so refreshing 20 feeds rebuilds the show/episode
+        # lists once at the end instead of once per feed (the OPML-freeze
+        # shape -- see _start_hydration). _show_refresh_needed records
+        # whether anything actually changed while deferred.
+        self._defer_show_refresh = False
+        self._show_refresh_needed = False
+        # "Check for new episodes" state: a snapshot of each loaded
+        # feed's episode audio URLs taken when the button is pressed,
+        # diffed as feeds reload. Feeds that never loaded before have no
+        # baseline and are not counted as new (first load, not a refresh).
+        self._check_all_active = False
+        self._check_all_snapshot: dict[str, set[str]] = {}
+        self._check_all_new: dict[str, int] = {}
+        self._check_all_failed: list[str] = []
         self._current_episodes: list[Episode] = []
         self._current_show_title: str = ""
         self._episode_show_titles: dict[int, str] = {}
@@ -185,6 +200,12 @@ class PodcastsTab(QWidget):
         self._add_rss_button = QPushButton("Add RSS URL")
         self._add_rss_button.clicked.connect(self._on_add_rss_clicked)
         top_bar.addWidget(self._add_rss_button)
+        self._check_button = QPushButton("Check for new episodes")
+        self._check_button.setToolTip(
+            "Reload all subscribed feeds and report which shows have new episodes."
+        )
+        self._check_button.clicked.connect(self._on_check_all_clicked)
+        top_bar.addWidget(self._check_button)
         layout.addLayout(top_bar)
 
         # Body: shows on the left, episode detail on the right.
@@ -324,6 +345,32 @@ class PodcastsTab(QWidget):
             self._set_status(f"Subscribed to {url}")
         else:
             self._set_status("Already subscribed to that feed")
+
+    def _update_check_button(self) -> None:
+        # Disabled while any hydration runs -- _start_hydration refuses
+        # a second one while the first is still going, so a press then
+        # would silently do nothing.
+        busy = self._thread is not None and self._thread.isRunning()
+        self._check_button.setEnabled(not busy)
+
+    def _on_check_all_clicked(self) -> None:
+        if self._thread is not None and self._thread.isRunning():
+            return
+        if not self._feed_urls:
+            self._set_status("No feeds subscribed yet")
+            return
+        # Baseline first: episode audio URLs are the stable identity
+        # (guid falls back to the audio URL in core/podcasts.py, so the
+        # audio URL alone is the safest single key).
+        self._check_all_snapshot = {
+            url: {ep.audio_url for ep in feed.episodes if ep.audio_url}
+            for url, feed in self._feeds.items()
+        }
+        self._check_all_new = {}
+        self._check_all_failed = []
+        self._check_all_active = True
+        self._set_status("Checking all feeds for new episodes...")
+        self._start_hydration(list(self._feed_urls))
 
     def _on_remove_feed_clicked(self) -> None:
         item = self._show_list.currentItem()
@@ -547,6 +594,11 @@ class PodcastsTab(QWidget):
         if not feed_urls:
             return
         logger.info("Hydration starting: %d feed(s)", len(feed_urls))
+        # From here on, per-feed loads only record their results -- the
+        # show/episode lists rebuild once when the hydration finishes
+        # (see _on_hydration_thread_finished), not once per feed.
+        self._defer_show_refresh = True
+        self._show_refresh_needed = False
         self._hydration_started = time.monotonic()
         self._worker = FeedHydrationWorker(feed_urls)
         self._thread = QThread()
@@ -557,6 +609,7 @@ class PodcastsTab(QWidget):
         self._worker.finished.connect(self._thread.quit)
         self._thread.finished.connect(self._on_hydration_thread_finished)
         self._thread.start()
+        self._update_check_button()
 
     def _on_feed_loaded(self, feed_url: str, feed: object) -> None:
         if self.sender() is not self._worker:
@@ -571,6 +624,19 @@ class PodcastsTab(QWidget):
             self._unconfirmed_feeds.discard(feed_url)
             self._save_stored_feeds()
             logger.info("New subscription confirmed and saved: %s", feed_url)
+        if self._check_all_active:
+            # Diff against the snapshot taken when the button was
+            # pressed. A feed with no baseline (never loaded before)
+            # is a first load, not a refresh -- not counted as new.
+            before = self._check_all_snapshot.get(feed_url)
+            if before is not None:
+                now = {ep.audio_url for ep in feed.episodes if ep.audio_url}
+                new = now - before
+                if new:
+                    self._check_all_new[feed.title or feed_url] = len(new)
+        if self._defer_show_refresh:
+            self._show_refresh_needed = True
+            return
         self._refresh_show_list()
         self._set_status(f"Loaded: {feed.title or feed_url}")
 
@@ -578,6 +644,8 @@ class PodcastsTab(QWidget):
         if self.sender() is not self._worker:
             return
         self._feed_errors[feed_url] = error
+        if self._check_all_active:
+            self._check_all_failed.append(feed_url)
         if feed_url in self._unconfirmed_feeds:
             # Never loaded even once -- don't keep a dead subscription
             # around, and since it was never saved, nothing to clean up
@@ -593,6 +661,9 @@ class PodcastsTab(QWidget):
             # refresh -- it stays subscribed; it may load next time, or
             # via the Retry button shown for it now.
             self._set_status(f"Could not load {feed_url}: {error}")
+        if self._defer_show_refresh:
+            self._show_refresh_needed = True
+            return
         self._refresh_show_list()
 
     def _on_hydration_thread_finished(self) -> None:
@@ -604,15 +675,44 @@ class PodcastsTab(QWidget):
             # problem, not a mystery -- no need to read the UI code first.
             logger.info("Hydration finished in %.1fs", time.monotonic() - self._hydration_started)
             self._hydration_started = None
+        # One rebuild for the whole hydration, not one per feed (see
+        # _start_hydration) -- and the check-all summary, computed
+        # BEFORE the worker/thread references below are cleared.
+        self._defer_show_refresh = False
+        if self._show_refresh_needed:
+            self._show_refresh_needed = False
+            self._refresh_show_list()
+        if self._check_all_active:
+            self._check_all_active = False
+            self._set_status(self._check_all_summary())
         if self._thread is not None:
             self._thread.deleteLater()
         if self._worker is not None:
             self._worker.deleteLater()
         self._worker = None
         self._thread = None
+        self._update_check_button()
+
+    def _check_all_summary(self) -> str:
+        """One line for a finished 'Check for new episodes' run: which
+        shows gained episodes, and how many feeds failed to load."""
+        total_new = sum(self._check_all_new.values())
+        if total_new:
+            parts = [f"{n} new in {title}" for title, n in self._check_all_new.items()]
+            summary = f"{total_new} new episode{'s' if total_new != 1 else ''}: " + ", ".join(parts)
+        else:
+            summary = "No new episodes"
+        failed = len(self._check_all_failed)
+        if failed:
+            summary += f" ({failed} feed{'s' if failed != 1 else ''} failed to load)"
+        return summary
 
     def stop_background_work(self) -> None:
         self._stop_preview()
+        # A terminated thread never fires its finished signal, so clear
+        # the deferral here or the show list would never rebuild again.
+        self._defer_show_refresh = False
+        self._check_all_active = False
         if self._thread is not None and self._thread.isRunning():
             # Metadata-only, short-lived worker: terminate() with no
             # wait()/disconnect(), exactly as BatchSetupDialog does.
