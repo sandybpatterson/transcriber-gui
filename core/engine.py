@@ -11,6 +11,7 @@ import os
 import subprocess
 import sys
 import tempfile
+import threading
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Callable, Optional
@@ -325,6 +326,82 @@ class _LogForwardingHandler(logging.Handler):
         self._on_progress(f"{self._prefix} ({self.format(record)})")
 
 
+def _prefetch_model(model_size: str, on_progress: Callable[[str], None]) -> None:
+    """Pre-download the faster-whisper model weights with visible progress.
+
+    WhisperModel's constructor downloads from Hugging Face with no
+    progress hook, so a first run sat silent for a full minute while the
+    model fetched -- the owner's own log showed exactly that. Fetching
+    the same snapshot first, with a tiny tqdm stand-in reporting percent
+    through on_progress, makes that visible. snapshot_download uses the
+    same HF cache the constructor reads, so a pre-fetched model is found
+    locally and NOT re-downloaded. When the model is already cached,
+    snapshot_download transfers nothing, update() is never called with
+    n > 0, and nothing is reported -- no spurious "100%" flash.
+
+    Failures raise here exactly as a WhisperModel constructor failure
+    would, and the existing callers handle them the same way -- never
+    swallowed.
+    """
+    from huggingface_hub import snapshot_download
+
+    # One shared percent across every bar huggingface_hub creates (the
+    # aggregate transfer bar and reconstruction bar, each with its own
+    # total, updated from several download threads): the display must
+    # only ever climb, never jump backwards when a second bar starts
+    # from zero.
+    shared = {"last_pct": -1, "lock": threading.Lock()}
+
+    class _ModelDownloadProgress:
+        """Minimal tqdm stand-in: only the methods huggingface_hub
+        actually calls on a custom tqdm_class (verified against the
+        2.5.0 wheel's _snapshot_download / utils/tqdm code): __init__
+        with total/desc/... kwargs, update(n), refresh(),
+        set_description(), set_description_str(), close(), and direct
+        assignment to .total (the aggregate-bar code adds each file's
+        size to the parent bars' totals)."""
+
+        def __init__(self, *args, **kwargs):
+            self.total = kwargs.get("total") or 0
+            self._done = kwargs.get("initial") or 0
+
+        def update(self, n: int | float | None = 1) -> None:
+            if not n:
+                return
+            with shared["lock"]:
+                self._done += n
+                if not self.total:
+                    return
+                pct = int(100 * self._done / self.total)
+                if pct <= shared["last_pct"]:
+                    return
+                shared["last_pct"] = pct
+            on_progress(f"Downloading voice model... {pct}%")
+
+        def refresh(self) -> None:
+            return None
+
+        def close(self) -> None:
+            return None
+
+        def set_description(self, *args, **kwargs) -> None:
+            return None
+
+        def set_description_str(self, *args, **kwargs) -> None:
+            return None
+
+        def set_postfix_str(self, *args, **kwargs) -> None:
+            return None
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *exc):
+            return False
+
+    snapshot_download(f"Systran/faster-whisper-{model_size}", tqdm_class=_ModelDownloadProgress)
+
+
 def transcribe_audio(
     audio_path: str,
     model_size: str = "base",
@@ -343,6 +420,12 @@ def transcribe_audio(
 
     if on_progress:
         on_progress("Transcribing... (loading model)")
+        # Pre-fetch with visible progress: WhisperModel's constructor
+        # downloads silently, which read as a hang on first run (see
+        # _prefetch_model). Only when someone is listening -- with no
+        # on_progress there is nothing to show and the constructor's
+        # own download is identical.
+        _prefetch_model(model_size, on_progress)
 
     from faster_whisper import WhisperModel
 
