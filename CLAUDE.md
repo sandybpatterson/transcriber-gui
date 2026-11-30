@@ -1277,3 +1277,44 @@ pause requested -- the queue runs straight through. `py_compile` clean
 on both touched files. Not verified here: the button itself on a real
 Qt run (no PySide6 on this VM) -- the first real proof is pressing
 Pause on Trenton's PC.
+
+---
+
+## Check all feeds for new episodes (November 30, 2026)
+
+Approved follow-up #6, built at the owner's request (2026-11-30). Feeds
+only ever loaded when clicked individually -- there was no "check all my
+shows" button.
+
+- `ui/podcasts_tab.py`: a "Check for new episodes" button sits beside
+  Import File / Add RSS URL. On click it snapshots each loaded feed's
+  episode audio URLs (the stable identity -- guid falls back to the
+  audio URL in `core/podcasts.py`), then rehydrates every subscribed
+  feed. As feeds reload, new audio URLs are diffed against the snapshot
+  and counted per show; the status line ends with one summary, e.g.
+  "3 new episodes: 2 new in X, 1 new in Y", or "No new episodes", with
+  "(N feeds failed to load)" appended when any feed fails. A feed that
+  never loaded before has no baseline -- a first load is not counted as
+  new. The button disables while any hydration runs (a press then
+  would be silently dropped by `_start_hydration`'s guard) and
+  re-enables when it finishes.
+- Ordering fix from the prework (review issue 7's shape): the show /
+  episode lists used to rebuild on EVERY feed load, so a 20-feed
+  refresh rebuilt them 20 times on the GUI thread. `_start_hydration`
+  now defers `_refresh_show_list()` for the whole hydration -- per-feed
+  loads only record results -- and `_on_hydration_thread_finished`
+  rebuilds the lists once at the end. This applies to every hydration
+  (launch, subscribe, import, retry, check-all), not just check-all.
+  `stop_background_work` clears the deferral flag too, since a
+  terminated thread never fires its finished signal.
+
+**Verified** with a scratch test (not committed): stubbed Qt (signals
+with working `sender()`, real threads) running the REAL `PodcastsTab`
+against fake feeds. Four cases pass: a feed gaining one episode reports
+"1 new episode: 1 new in Show A" while a never-loaded feed is not
+counted, the show list rebuilds exactly once for a 3-feed hydration,
+and the button is disabled mid-run; a second press with nothing new
+says "No new episodes"; a failing feed adds "(1 feed failed to load)";
+no subscriptions says "No feeds subscribed yet". `py_compile` clean.
+Not verified here: a real multi-feed refresh on Windows (no PySide6
+on this VM) -- the first real proof is the button on Trenton's PC.
