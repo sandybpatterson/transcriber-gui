@@ -145,6 +145,16 @@ class UpNextTab(QWidget):
         self.table.itemSelectionChanged.connect(self._update_buttons)
         layout.addWidget(self.table, stretch=1)
 
+        # Empty state (added November 2026): the big empty table used to
+        # take up half the Transcribe tab when nothing was queued. One
+        # line instead, until the first item lands -- then the table and
+        # its buttons appear. Toggled in _refresh_table().
+        self._empty_label = QLabel(
+            "Queue is empty — add a video above, or queue episodes from Podcasts."
+        )
+        self._empty_label.setWordWrap(True)
+        layout.addWidget(self._empty_label)
+
         buttons_row = QHBoxLayout()
         self.move_up_button = QPushButton("Move Up")
         self.move_up_button.clicked.connect(self._on_move_up)
@@ -184,7 +194,12 @@ class UpNextTab(QWidget):
         # finished queue item's transcript still gets a Library sidecar
         # (see _on_item_finished), so it's reachable there.
         buttons_row.addStretch(1)
-        layout.addLayout(buttons_row)
+        # Wrapped so the empty state can hide the whole row with the
+        # table (see _refresh_table) instead of a row of greyed-out
+        # buttons sitting under "Queue is empty".
+        self._buttons_widget = QWidget()
+        self._buttons_widget.setLayout(buttons_row)
+        layout.addWidget(self._buttons_widget)
 
         self.status_label = QLabel("")
         layout.addWidget(self.status_label)
@@ -361,6 +376,12 @@ class UpNextTab(QWidget):
     # ------------------------------------------------------------------
     def _refresh_table(self) -> None:
         self.table.setRowCount(len(self._items))
+        # Empty state: hide the table and its buttons, show the one-line
+        # placeholder instead (and back again when the first item lands).
+        empty = not self._items
+        self.table.setVisible(not empty)
+        self._buttons_widget.setVisible(not empty)
+        self._empty_label.setVisible(empty)
         for row, item in enumerate(self._items):
             source = item.get("subtitle") or item.get("source_type") or ""
             status = item.get("status") or "queued"
