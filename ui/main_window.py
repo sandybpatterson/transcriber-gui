@@ -72,6 +72,7 @@ from ui.diarization_setup_wizard import DiarizationSetupWizard
 from ui.library_tab import LibraryTab
 from ui.podcasts_tab import PodcastsTab
 from ui.results_view import ResultsView
+from ui.settings_dialog import SettingsDialog
 from ui.up_next_tab import UpNextTab
 
 _logger = logging.getLogger(__name__)
@@ -117,9 +118,18 @@ class DropZone(QLabel):
         self.setAlignment(Qt.AlignCenter)
         self.setMinimumHeight(120)
         self.setStyleSheet(
-            "QLabel { border: 2px dashed #888; border-radius: 8px; padding: 20px; }"
+            "QLabel { border: 1px solid #334155; border-radius: 8px; padding: 20px; }"
         )
+        self.show_empty()
+
+    def show_empty(self) -> None:
         self.setText("Drag and drop a video file here\n(or use Browse below)")
+
+    def set_selected(self, path: str) -> None:
+        # The chosen file (or URL) lives here now, instead of a second
+        # "No file selected" label row underneath -- one place for it.
+        name = path if is_url(path) else Path(path).name
+        self.setText(f"{name}\n(Drop another file or Browse to change)")
 
     def dragEnterEvent(self, event: QDragEnterEvent) -> None:
         if event.mimeData().hasUrls():
@@ -279,6 +289,7 @@ class MainWindow(QMainWindow):
         shared Start / Cancel / progress / status row."""
         tab = QWidget()
         layout = QVBoxLayout(tab)
+        layout.setSpacing(8)
 
         self._stack = QStackedWidget()
         self._intake_page = self._build_intake_page()
@@ -304,10 +315,26 @@ class MainWindow(QMainWindow):
         self.progress_bar.setVisible(False)
         layout.addWidget(self.progress_bar)
 
+        # "Check for updates" used to sit in the Intake page's row of
+        # transcription actions, where it didn't belong -- it lives down
+        # here now, beside the status line and out of the working flow.
+        status_row = QHBoxLayout()
         self.status_label = QLabel("")
-        layout.addWidget(self.status_label)
+        status_row.addWidget(self.status_label, stretch=1)
+        self.update_button = QPushButton("Check for updates")
+        self.update_button.clicked.connect(self._on_update_button_clicked)
+        status_row.addWidget(self.update_button)
+        layout.addLayout(status_row)
 
         return tab
+
+    def _set_start_enabled(self, enabled: bool) -> None:
+        # The Intake page has its own Start button next to the file
+        # choice; both start the same transcription, so they share one
+        # enabled state.
+        self.start_button.setEnabled(enabled)
+        if hasattr(self, "intake_start_button"):
+            self.intake_start_button.setEnabled(enabled)
 
     def _build_intake_page(self) -> QWidget:
         """Page 0: drop zone, file/URL pickers, options, the queue
@@ -321,15 +348,24 @@ class MainWindow(QMainWindow):
         keep its natural size instead."""
         page = QWidget()
         layout = QVBoxLayout(page)
+        # Even 10px gaps between sections -- the old default spacing left
+        # the page lopsided, wide gaps in some places and none in others.
+        layout.setSpacing(10)
 
         self.drop_zone = DropZone(self._set_video_path)
         layout.addWidget(self.drop_zone)
 
+        # Start sits here now, next to the file choice, instead of only
+        # at the very bottom under the queue -- after picking a file at
+        # the top, the action is right beside it.
         browse_row = QHBoxLayout()
-        self.file_label = QLabel("No file selected")
+        self.intake_start_button = QPushButton("Start transcription")
+        self.intake_start_button.setEnabled(False)
+        self.intake_start_button.clicked.connect(self._start_transcription)
+        browse_row.addWidget(self.intake_start_button)
+        browse_row.addStretch(1)
         browse_button = QPushButton("Browse...")
         browse_button.clicked.connect(self._browse_file)
-        browse_row.addWidget(self.file_label, stretch=1)
         browse_row.addWidget(browse_button)
         layout.addLayout(browse_row)
 
@@ -346,9 +382,10 @@ class MainWindow(QMainWindow):
         layout.addLayout(url_row)
 
         channels_row = QHBoxLayout()
-        self.update_button = QPushButton("Check for updates")
-        self.update_button.clicked.connect(self._on_update_button_clicked)
-        channels_row.addWidget(self.update_button)
+        settings_button = QPushButton("Settings...")
+        settings_button.setToolTip("Log sending and other app settings.")
+        settings_button.clicked.connect(self._open_settings)
+        channels_row.addWidget(settings_button)
         channels_row.addStretch(1)
         batch_button = QPushButton("Transcribe multiple URLs...")
         batch_button.clicked.connect(self._open_batch_setup)
@@ -431,22 +468,8 @@ class MainWindow(QMainWindow):
         self.diarize_panel.setVisible(False)
         self.diarize_checkbox.toggled.connect(self._on_diarize_toggled)
 
-        # --- send logs: paste a GitHub token once, logs go to the repo
-        # when the app closes or crashes, or press Send logs now ---
-        logs_row = QHBoxLayout()
-        logs_row.addWidget(QLabel("Send logs to GitHub"))
-        self.logs_token_input = QLineEdit()
-        self.logs_token_input.setEchoMode(QLineEdit.EchoMode.Password)
-        self.logs_token_input.setPlaceholderText("Paste a GitHub token to send logs...")
-        self.logs_token_input.editingFinished.connect(self._on_logs_token_edited)
-        logs_row.addWidget(self.logs_token_input, stretch=1)
-        self.logs_send_button = QPushButton("Send logs now")
-        self.logs_send_button.clicked.connect(self._on_send_logs_clicked)
-        logs_row.addWidget(self.logs_send_button)
-        layout.addLayout(logs_row)
-        self.logs_status_label = QLabel("")
-        layout.addWidget(self.logs_status_label)
-        self._refresh_logs_status()
+        # (The log-sending token row used to sit here, between the
+        # options and the queue -- it moved to the Settings dialog.)
 
         # Up Next merged in here as this tab's queue section on
         # 2026-11-30 (owner's direction: "upnext is just the que on the
@@ -458,6 +481,7 @@ class MainWindow(QMainWindow):
         queue_label = QLabel("Queue")
         font = queue_label.font()
         font.setBold(True)
+        font.setPointSize(font.pointSize() + 2)
         queue_label.setFont(font)
         layout.addWidget(queue_label)
         self.up_next_tab = UpNextTab(
@@ -720,8 +744,8 @@ class MainWindow(QMainWindow):
 
     def _set_video_path(self, path: str) -> None:
         self.video_path = path
-        self.file_label.setText(path if is_url(path) else Path(path).name)
-        self.start_button.setEnabled(True)
+        self.drop_zone.set_selected(path)
+        self._set_start_enabled(True)
         self._refresh_play_button()
 
     def _select_cookies_source(self, source: str) -> None:
@@ -751,27 +775,11 @@ class MainWindow(QMainWindow):
         if checked:
             self._refresh_diarize_setup_state()
 
-    # --- send logs: token + manual send (auto-send runs on close/crash) ---
-    def _on_logs_token_edited(self) -> None:
-        # The field is cleared after saving: the token is never shown
-        # back, and the status line says whether one is saved.
-        log_sender.save_token(self._settings, self.logs_token_input.text())
-        self.logs_token_input.clear()
-        self._refresh_logs_status()
-
-    def _on_send_logs_clicked(self) -> None:
-        ok, message = log_sender.send_logs_if_configured(self._settings)
-        self.logs_status_label.setText(message if ok else f"Could not send logs: {message}")
-
-    def _refresh_logs_status(self) -> None:
-        if log_sender.has_token(self._settings):
-            self.logs_status_label.setText(
-                "Token saved. Logs send automatically when the app closes or crashes."
-            )
-        else:
-            self.logs_status_label.setText(
-                "Paste a GitHub token above to send logs when the app closes or crashes."
-            )
+    def _open_settings(self) -> None:
+        # Log sending (and future app settings) live here now, not in
+        # the middle of the Transcribe tab.
+        dialog = SettingsDialog(self._settings, self)
+        dialog.exec()
 
     def _refresh_diarize_setup_state(self) -> None:
         # "Verified" means this exact token already passed a real access
@@ -973,7 +981,7 @@ class MainWindow(QMainWindow):
         self._show_studio()
         self.results_view.clear()
         self._set_export_enabled(False)
-        self.start_button.setEnabled(False)
+        self._set_start_enabled(False)
         self.cancel_button.setVisible(True)
         self.cancel_button.setEnabled(True)
         self.progress_bar.setVisible(True)
@@ -1152,7 +1160,7 @@ class MainWindow(QMainWindow):
         self.progress_bar.setVisible(False)
         self.cancel_button.setVisible(False)
         self.cancel_button.setEnabled(True)
-        self.start_button.setEnabled(True)
+        self._set_start_enabled(True)
         # Only delete the Qt objects once we know the thread actually stopped —
         # deleting a QThread that is still executing is undefined behavior.
         # If it never stopped, drop the Python references and let it leak
