@@ -1381,3 +1381,39 @@ update and install it with the full-auto updater.
 
 Not verified here: launching the built exe (no Windows on this VM) --
 the first real proof is Trenton downloading v1.0.4 and running it.
+
+---
+
+## Transcribe tab cleanup (November 30, 2026)
+
+Owner picked all six ideas from the first-tab review. Three files changed
+(`ui/settings_dialog.py` new, `ui/main_window.py`, `ui/up_next_tab.py`).
+
+1. Logs row moved out of the Transcribe tab into a new Settings dialog
+   (Settings... button in the Intake row). Same behavior, same wording:
+   token saves on Enter/focus-out and the field clears, "Send logs now"
+   sends, status line says whether a token is saved. Auto-send on close
+   / crash is untouched (still in `MainWindow.closeEvent`).
+2. The chosen file name now shows inside the drop zone itself
+   (`DropZone.set_selected` / `show_empty`); the "No file selected" label
+   row is gone. Browse stays, right-aligned in that row.
+3. A second Start button sits next to the file choice on the Intake page.
+   Both Start buttons call `_start_transcription` and share one enabled
+   state via `_set_start_enabled` (the four old direct `setEnabled`
+   sites now go through it).
+4. Empty queue collapses to one line ("Queue is empty — add a video
+   above, or queue episodes from Podcasts."). The table and its buttons
+   hide until the first item lands; toggled in `UpNextTab._refresh_table`,
+   which is the single choke point for queue changes.
+5. "Check for updates" moved out of the Intake action row to the bottom
+   status row, beside the status label. Same button, same handlers.
+6. Look: drop zone border is a solid hairline (`#334155`) instead of
+   dashed; Intake page spacing is an even 10px; Queue label is 2pt larger.
+
+Verification: `py_compile` clean on all three files. Launched the real
+app offscreen here (PySide6 installed in a scratch venv for this) and
+screenshotted it: empty state, file-picked state (name in the drop zone,
+both Start buttons enabled), queued-item state (table back), and the
+Settings dialog -- all as designed. First real proof is still Trenton
+running it on his PC; these changes are in main only, not in any
+release yet (v1.0.4 predates them).
