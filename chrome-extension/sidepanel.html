@@ -1,0 +1,28 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>Scribe</title>
+    <link rel="stylesheet" href="sidepanel.css" />
+  </head>
+  <body>
+    <header>
+      <h1 id="title">Scribe</h1>
+      <div class="row">
+        <select id="track" aria-label="Caption language" hidden></select>
+        <button id="reload" title="Load the transcript again">Reload</button>
+      </div>
+      <input id="search" type="search" placeholder="Search transcript" aria-label="Search transcript" disabled />
+      <div class="row actions">
+        <button id="copy" disabled>Copy</button>
+        <button id="txt" disabled>.txt</button>
+        <button id="srt" disabled>.srt</button>
+        <label class="check"><input id="stamps" type="checkbox" /> Timestamps</label>
+      </div>
+    </header>
+    <p id="status" role="status">Open a YouTube video.</p>
+    <ol id="lines"></ol>
+    <script type="module" src="sidepanel.js"></script>
+  </body>
+</html>

@@ -1,0 +1,10 @@
+{
+  "name": "scribe-chrome",
+  "private": true,
+  "type": "module",
+  "description": "Dev scripts only. Not part of the extension zip.",
+  "scripts": {
+    "test": "node --test tests/captions.test.mjs",
+    "zip": "node scripts/build-zip.mjs"
+  }
+}

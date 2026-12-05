@@ -1417,3 +1417,45 @@ both Start buttons enabled), queued-item state (table back), and the
 Settings dialog -- all as designed. First real proof is still Trenton
 running it on his PC; these changes are in main only, not in any
 release yet (v1.0.4 predates them).
+
+---
+
+## Chrome extension (added December 5, 2026)
+
+`chrome-extension/` holds a separate, much slimmer, YouTube-only Chrome
+extension (Manifest V3), at the owner's request: "a much more simpler and
+slimmed down version that only works with youtube", built in a new folder
+inside this repo, to be published on the Chrome Web Store. It shares no
+code at runtime with the desktop app -- it is plain JavaScript; only the
+caption-parsing rules (duplicate-line cleanup, 3000-segment breaker) and
+the .txt/.srt formats were ported. Captions only: no Whisper, no speaker
+labels, no Facebook, no podcasts. Export is .txt and .srt (no .docx --
+the owner didn't ask for it).
+
+- How it fetches: the service worker asks YouTube's player API as the
+  ANDROID client (version in `ANDROID_VERSION`, background.js), then
+  downloads the chosen track with `fmt=json3`. A session DNR rule strips
+  the chrome-extension Origin (YouTube 403s it) and sets the Android UA,
+  scoped by `initiatorDomains` to the extension's own requests. No
+  cookies (`credentials: "omit"`). Fallback: content.js clicks YouTube's
+  "Show transcript" panel and reads the segments (2026 and legacy
+  markup), then closes it.
+- Why not the page's own caption URLs: as of 2025-2026 YouTube's web
+  timedtext URLs need a `pot` (proof-of-origin) token and return an empty
+  200 without it; `get_transcript` returns 400. Both were ruled out.
+- Verified: 10 Node unit tests (`npm test` in chrome-extension/); the
+  real extension in headless Chrome against a faked YouTube (direct path,
+  language switch, click-to-seek, playing-line highlight, search, the
+  transcript-panel fallback, zero console errors); and real outgoing
+  headers through a local HTTPS server standing in for www.youtube.com
+  (Origin removed, Android UA set, no cookies, page traffic untouched,
+  non-YouTube caption URLs refused). NOT verified against real YouTube:
+  the build sandbox blocks youtube.com. First real check: load unpacked
+  and open a captioned video.
+- Packaging: `npm run zip` locally, or the `Chrome extension` workflow
+  uploads the zip as an artifact on every push touching the folder.
+  Listing text, permission justifications and privacy policy are in
+  `STORE_LISTING.md` / `PRIVACY.md`; screenshots in `store/`.
+- The exe workflow's path filter (`**.py`, etc.) does not match anything
+  in the extension folder -- keep it that way (no .py files there), or
+  every extension change rebuilds the 440 MB exe.
