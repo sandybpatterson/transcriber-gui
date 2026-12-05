@@ -167,3 +167,25 @@ export function videoIdFromUrl(url) {
   const m = u.pathname.match(/^\/(?:shorts|live|embed)\/([^/?#]+)/);
   return m ? valid(m[1]) : null;
 }
+
+// The line being spoken at `time` seconds, or null in a gap between lines.
+// Segments must be sorted by start. A line stays up for `linger` seconds
+// past its end so short gaps don't make the caption flicker.
+export function lineAt(segments, time, linger = 1.5) {
+  if (!Array.isArray(segments) || !Number.isFinite(time)) return null;
+  let lo = 0;
+  let hi = segments.length - 1;
+  let found = -1;
+  while (lo <= hi) {
+    const mid = (lo + hi) >> 1;
+    if (segments[mid].start <= time) {
+      found = mid;
+      lo = mid + 1;
+    } else {
+      hi = mid - 1;
+    }
+  }
+  if (found === -1) return null;
+  const seg = segments[found];
+  return time <= seg.end + linger ? seg : null;
+}

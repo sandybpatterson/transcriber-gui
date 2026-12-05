@@ -7,6 +7,17 @@ transcript of the YouTube video in the current tab, in Chrome's side panel.
   transcript.
 - Click a line to jump the video there. The playing line is highlighted.
 - Search, pick a caption language, Copy, or download `.txt` / `.srt`.
+- **Captions over another tab** (a fullscreen game, say): press
+  `Alt+Shift+C` on that tab. A draggable caption box shows the line being
+  spoken. Same shortcut hides it. Change the key at
+  `chrome://extensions/shortcuts`. Uses `activeTab` + `scripting` only, so
+  Scribe never gets access to other sites.
+- **Player controls** in the panel (play/pause, ±10 s, mute, volume) when
+  the followed video's tab isn't the one on screen.
+- **Several YouTube tabs:** Scribe follows, in order: a tab pinned in the
+  panel's dropdown, the active tab if it's a video, the video that's
+  playing (newest start wins), the most recently used video tab. The
+  dropdown appears once there are two or more video tabs.
 - Captions only. No Whisper, no speaker labels, no Facebook, no podcasts.
   A video with no captions says so. Use the desktop app for those.
 
@@ -31,7 +42,8 @@ version), then the selectors in `content.js` `readSegments()`.
 | --- | --- |
 | `manifest.json` | MV3 manifest |
 | `background.js` | Service worker: track list and caption download |
-| `content.js` | On youtube.com: seek, playing position, transcript-panel fallback |
+| `content.js` | On youtube.com: seek, play/pause/volume, playing position, play/pause reports, transcript-panel fallback |
+| `overlay.js` | Caption box injected on shortcut press; a popover, so it stays over fullscreen |
 | `sidepanel.html/.css/.js` | The panel UI |
 | `lib/captions.js` | json3/VTT parsing, track choice, URL parsing (ported from `core/captions.py`) |
 | `lib/exporters.js` | `.txt` / `.srt` (same formats as `exporters.py`) |

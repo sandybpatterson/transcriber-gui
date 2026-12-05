@@ -21,6 +21,7 @@ const RUNTIME = [
   "sidepanel.css",
   "sidepanel.js",
   "lib",
+  "overlay.js",
   "icons",
 ];
 

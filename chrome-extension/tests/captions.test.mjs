@@ -135,3 +135,20 @@ test("exporters: txt, srt, clock, file names", () => {
   assert.equal(safeFileName('What: is "this"? <1/2>.'), "What is this 1 2");
   assert.equal(safeFileName("   "), "transcript");
 });
+
+test("lineAt: current line, gaps, before start", async () => {
+  const { lineAt } = await import("../lib/captions.js");
+  const segs = [
+    { start: 1, end: 3, text: "a" },
+    { start: 3, end: 5, text: "b" },
+    { start: 20, end: 22, text: "c" },
+  ];
+  assert.equal(lineAt(segs, 0.5), null);
+  assert.equal(lineAt(segs, 1)?.text, "a");
+  assert.equal(lineAt(segs, 4.9)?.text, "b");
+  assert.equal(lineAt(segs, 6)?.text, "b"); // lingers 1.5 s
+  assert.equal(lineAt(segs, 10), null); // long gap
+  assert.equal(lineAt(segs, 21)?.text, "c");
+  assert.equal(lineAt([], 5), null);
+  assert.equal(lineAt(segs, NaN), null);
+});

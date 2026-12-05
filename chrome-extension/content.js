@@ -89,8 +89,29 @@
     const title =
       document.querySelector("ytd-watch-metadata h1")?.textContent?.trim() ||
       document.title.replace(/\s*-\s*YouTube\s*$/, "");
-    return { url: location.href, title, time: v ? v.currentTime : null };
+    return {
+      url: location.href,
+      title,
+      time: v ? v.currentTime : null,
+      duration: v && Number.isFinite(v.duration) ? v.duration : null,
+      paused: v ? v.paused : true,
+      volume: v ? v.volume : null,
+      muted: v ? v.muted : false,
+    };
   }
+
+  // Tell the service worker when a video starts or stops, so Scribe can
+  // follow the video that is actually playing when several tabs are open.
+  // Media events don't bubble, so listen in the capture phase.
+  function report(playing) {
+    chrome.runtime.sendMessage({ type: "playback", playing }).catch(() => {});
+  }
+  document.addEventListener("play", (e) => e.target instanceof HTMLVideoElement && report(true), true);
+  for (const type of ["pause", "ended", "emptied"]) {
+    document.addEventListener(type, (e) => e.target instanceof HTMLVideoElement && report(false), true);
+  }
+  const playingNow = video();
+  if (playingNow && !playingNow.paused) report(true);
 
   chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
     if (sender.id !== chrome.runtime.id) return false;
@@ -102,6 +123,28 @@
       } else {
         sendResponse({ ok: false, error: "No video on this page." });
       }
+      return false;
+    }
+    if (msg?.type === "control") {
+      // Play/pause and volume from the side panel, when the video's tab
+      // isn't the one on screen.
+      const v = video();
+      if (!v) {
+        sendResponse({ ok: false, error: "No video on this page." });
+        return false;
+      }
+      if (msg.action === "toggle") {
+        if (v.paused) v.play().catch(() => {});
+        else v.pause();
+      } else if (msg.action === "seekBy" && Number.isFinite(msg.delta)) {
+        v.currentTime = Math.max(0, v.currentTime + msg.delta);
+      } else if (msg.action === "volume" && Number.isFinite(msg.value)) {
+        v.volume = Math.min(1, Math.max(0, msg.value));
+        if (v.volume > 0) v.muted = false;
+      } else if (msg.action === "mute") {
+        v.muted = !v.muted;
+      }
+      sendResponse({ ok: true, result: info() });
       return false;
     }
     if (msg?.type === "info") {

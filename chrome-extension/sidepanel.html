@@ -8,7 +8,16 @@
   </head>
   <body>
     <header>
+      <select id="follow" aria-label="Which video to follow" hidden></select>
       <h1 id="title">Scribe</h1>
+      <div id="player" class="row player" hidden>
+        <button id="back" title="Back 10 seconds">−10s</button>
+        <button id="play" title="Play or pause the video">Play</button>
+        <button id="fwd" title="Forward 10 seconds">+10s</button>
+        <span id="clock" class="clock"></span>
+        <button id="mute" title="Mute or unmute">Mute</button>
+        <input id="volume" type="range" min="0" max="100" step="1" aria-label="Volume" />
+      </div>
       <div class="row">
         <select id="track" aria-label="Caption language" hidden></select>
         <button id="reload" title="Load the transcript again">Reload</button>
@@ -23,6 +32,7 @@
     </header>
     <p id="status" role="status">Open a YouTube video.</p>
     <ol id="lines"></ol>
+    <footer id="tip">Captions over a game or another tab: go to that tab and press <kbd id="key">Alt+Shift+C</kbd>. Press it again to hide them.</footer>
     <script type="module" src="sidepanel.js"></script>
   </body>
 </html>

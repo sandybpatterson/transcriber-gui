@@ -1459,3 +1459,33 @@ the owner didn't ask for it).
 - The exe workflow's path filter (`**.py`, etc.) does not match anything
   in the extension folder -- keep it that way (no .py files there), or
   every extension change rebuilds the 440 MB exe.
+
+### Extension v1.1.0 (December 5, 2026)
+
+Three owner requests, same day. Constraint from the owner: nothing that
+draws extra Web Store review, so no `<all_urls>` / broad host access.
+
+- **Captions over a fullscreen game** (`overlay.js`): the owner plays a
+  fullscreen game in one tab with a video in another. A `commands`
+  shortcut (`toggle-overlay`, Alt+Shift+C) grants `activeTab` on the
+  game tab; background injects `overlay.js` with `scripting`. It's a
+  `popover="manual"` element (top layer) and re-shows itself on
+  `fullscreenchange`, so it stays above element fullscreen (verified by
+  screenshot over a fullscreened canvas; note `elementFromPoint` did NOT
+  report it on top in headless even though it rendered on top -- don't
+  trust that check). Text comes over a port from the worker, which polls
+  the YouTube tab's position every 300 ms and uses `lineAt()`. Draggable,
+  text size +/-, both saved. Shortcut press can't work on chrome:// or
+  the Web Store (badge "!" then).
+- **Which tab to follow** (`pickSource` in background.js), shared by panel
+  and overlay: pinned (panel dropdown) > the panel window's active tab if
+  it's a video > playing (content.js reports play/pause; newest start
+  wins; kept in `storage.session`) > most recently used video tab.
+- **Player controls** in the panel (play/pause, +/-10 s, mute, volume),
+  shown only when the followed video isn't the active tab. Sent to
+  content.js as `control` messages; it drives the `<video>` element.
+- Verified in headless Chrome with a fake game page and two fake YouTube
+  tabs (real audio file for play/pause/volume/mute). The +10 s step reset
+  to 0 there only because the fake server lacks range requests; the same
+  `currentTime` assignment passed in the click-to-seek test. Still not
+  run against real YouTube.

@@ -2,8 +2,8 @@
   "manifest_version": 3,
   "name": "Scribe: Transcripts for YouTube",
   "short_name": "Scribe",
-  "version": "1.0.0",
-  "description": "Read, search, copy and download the transcript of any YouTube video with captions, in a side panel.",
+  "version": "1.1.0",
+  "description": "Read, search and download any YouTube transcript in a side panel, or show live captions over another tab, like a game.",
   "icons": {
     "16": "icons/icon16.png",
     "32": "icons/icon32.png",
@@ -15,6 +15,12 @@
     "default_icon": {
       "16": "icons/icon16.png",
       "32": "icons/icon32.png"
+    }
+  },
+  "commands": {
+    "toggle-overlay": {
+      "suggested_key": { "default": "Alt+Shift+C" },
+      "description": "Show or hide live captions on this tab (from the YouTube video playing in another tab)"
     }
   },
   "side_panel": {
@@ -31,7 +37,7 @@
       "run_at": "document_idle"
     }
   ],
-  "permissions": ["sidePanel", "storage", "declarativeNetRequestWithHostAccess"],
+  "permissions": ["sidePanel", "storage", "declarativeNetRequestWithHostAccess", "activeTab", "scripting"],
   "host_permissions": ["https://www.youtube.com/*", "https://m.youtube.com/*"],
   "minimum_chrome_version": "116"
 }

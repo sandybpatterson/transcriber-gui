@@ -3,6 +3,14 @@ import { formatClock, safeFileName, toSrt, toTxt } from "./lib/exporters.js";
 
 const $ = (id) => document.getElementById(id);
 const els = {
+  follow: $("follow"),
+  player: $("player"),
+  play: $("play"),
+  back: $("back"),
+  fwd: $("fwd"),
+  mute: $("mute"),
+  volume: $("volume"),
+  clock: $("clock"),
   title: $("title"),
   track: $("track"),
   reload: $("reload"),
@@ -19,6 +27,7 @@ const state = {
   tabId: null,
   videoId: null,
   title: "",
+  activeTabId: null, // the tab on screen in this window
   tracks: [],
   segments: [],
   loadToken: 0, // a newer load makes older, still-running loads drop their results
@@ -134,14 +143,49 @@ async function currentTab() {
   return tab ?? null;
 }
 
+// With several YouTube tabs open, the service worker decides which one to
+// follow (pinned, else this window's active tab, else the playing one).
+// The dropdown appears once there is a choice to make.
+function renderFollow(src) {
+  const show = src.tabs.length > 1 || src.pinnedTabId != null;
+  els.follow.hidden = !show;
+  if (!show) return;
+  const auto = document.createElement("option");
+  auto.value = "auto";
+  auto.textContent = "Follow: the video that's playing";
+  const opts = src.tabs.map((t) => {
+    const opt = document.createElement("option");
+    opt.value = String(t.id);
+    opt.textContent = `Pin: ${t.title}${t.playing ? " (playing)" : ""}`;
+    return opt;
+  });
+  els.follow.replaceChildren(auto, ...opts);
+  els.follow.value = src.pinnedTabId != null ? String(src.pinnedTabId) : "auto";
+}
+
+async function sourceTab() {
+  const active = await currentTab();
+  state.activeTabId = active?.id ?? null;
+  try {
+    const src = await ask({ type: "source", activeTabId: active?.id ?? null });
+    renderFollow(src);
+    if (src.tabId == null) return null;
+    return await chrome.tabs.get(src.tabId);
+  } catch {
+    return null;
+  }
+}
+
 async function loadForActiveTab({ force = false } = {}) {
-  const tab = await currentTab();
+  const tab = await sourceTab();
   const videoId = tab?.url ? videoIdFromUrl(tab.url) : null;
+  updatePlayerVisibility();
   if (!force && tab?.id === state.tabId && videoId === state.videoId) return;
 
   const token = ++state.loadToken;
   state.tabId = tab?.id ?? null;
   state.videoId = videoId;
+  updatePlayerVisibility();
   state.tracks = [];
   state.title = "";
   clearTranscript();
@@ -275,15 +319,53 @@ els.lines.addEventListener("click", async (e) => {
 
 // ---- follow the playing line ----
 
+// Player controls show only when the followed video isn't the tab on screen
+// (the panel is open over a game or another page).
+function updatePlayerVisibility() {
+  els.player.hidden = !(state.videoId && state.tabId != null && state.tabId !== state.activeTabId);
+}
+
+let volumeDragging = false;
+function updatePlayer(info) {
+  if (els.player.hidden || !info) return;
+  els.play.textContent = info.paused ? "Play" : "Pause";
+  els.mute.textContent = info.muted ? "Unmute" : "Mute";
+  if (!volumeDragging && typeof info.volume === "number") {
+    els.volume.value = String(Math.round((info.muted ? 0 : info.volume) * 100));
+  }
+  if (typeof info.time === "number") {
+    els.clock.textContent = info.duration
+      ? `${formatClock(info.time)} / ${formatClock(info.duration)}`
+      : formatClock(info.time);
+  }
+}
+
+async function control(action, extra = {}) {
+  try {
+    updatePlayer(await askTab({ type: "control", action, ...extra }));
+  } catch (err) {
+    setStatus(err.message);
+  }
+}
+
+els.play.addEventListener("click", () => control("toggle"));
+els.back.addEventListener("click", () => control("seekBy", { delta: -10 }));
+els.fwd.addEventListener("click", () => control("seekBy", { delta: 10 }));
+els.mute.addEventListener("click", () => control("mute"));
+els.volume.addEventListener("pointerdown", () => (volumeDragging = true));
+els.volume.addEventListener("pointerup", () => (volumeDragging = false));
+els.volume.addEventListener("input", () => control("volume", { value: Number(els.volume.value) / 100 }));
+
 async function followPlayback() {
-  if (document.hidden || !state.segments.length) return;
+  if (document.hidden || state.tabId == null || !state.videoId) return;
   let info;
   try {
     info = await askTab({ type: "info" });
   } catch {
     return;
   }
-  if (typeof info?.time !== "number") return;
+  updatePlayer(info);
+  if (typeof info?.time !== "number" || !state.segments.length) return;
   const t = info.time;
   let now = -1;
   for (let i = 0; i < state.segments.length; i += 1) {
@@ -305,10 +387,31 @@ setInterval(followPlayback, 1000);
 
 // ---- react to tab changes ----
 
+els.follow.addEventListener("change", async () => {
+  const v = els.follow.value;
+  await ask({ type: "pin", tabId: v === "auto" ? null : Number(v) });
+  loadForActiveTab();
+});
+
 chrome.tabs.onActivated.addListener(() => loadForActiveTab());
+chrome.tabs.onRemoved.addListener(() => loadForActiveTab());
 chrome.tabs.onUpdated.addListener((tabId, change) => {
-  if (tabId === state.tabId && (change.url || change.status === "complete")) loadForActiveTab();
+  if (change.url || change.title || change.status === "complete") loadForActiveTab();
 });
 chrome.windows.onFocusChanged.addListener(() => loadForActiveTab());
+chrome.storage.onChanged.addListener((changes, area) => {
+  if (area === "session" && (changes.playing || changes.pinnedTabId)) loadForActiveTab();
+});
 
 loadForActiveTab();
+
+// Show the real overlay shortcut; the user can change or clear it at
+// chrome://extensions/shortcuts.
+chrome.commands.getAll().then((cmds) => {
+  const key = cmds.find((c) => c.name === "toggle-overlay")?.shortcut;
+  const kbd = document.getElementById("key");
+  if (key) kbd.textContent = key;
+  else
+    document.getElementById("tip").textContent =
+      "Captions over a game or another tab: set a shortcut for Scribe at chrome://extensions/shortcuts.";
+});
