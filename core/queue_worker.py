@@ -117,6 +117,7 @@ class QueueWorker(QObject):
     finished = Signal()  # whole queue done (all items terminal)
     cancelled = Signal()
     paused = Signal()  # worker reached a pause point between items
+    item_method = Signal(str, str)  # item id, "youtube" or "audio" (weekly flow)
 
     def __init__(
         self,
@@ -267,7 +268,31 @@ class QueueWorker(QObject):
 
         segments = None
         effective_model_size = self.model_size
-        if (
+
+        # Weekly flow (core/weekly.py): a podcast episode matched to a
+        # YouTube video carries "youtube_url". Pull that video's
+        # transcript first; on a miss, transcribe the RSS audio. Items
+        # without the key behave exactly as before.
+        youtube_url = item.get("youtube_url") or ""
+        weekly_item = "youtube_url" in item
+        if youtube_url and not effective_diarize:
+            progress("Getting the YouTube transcript...")
+            caption_segments = fetch_captions(youtube_url, language=effective_language)
+            self._check_cancelled()
+            if caption_segments:
+                segments = caption_segments
+                item["method"] = "youtube"
+                self.item_method.emit(item_id, "youtube")
+                progress("Done (YouTube transcript).")
+            else:
+                progress("No YouTube transcript -- transcribing the audio instead.")
+        if weekly_item:
+            if segments is None:
+                item["method"] = "audio"
+                self.item_method.emit(item_id, "audio")
+                if self.model_size == USE_YOUTUBE_CAPTIONS:
+                    effective_model_size = FALLBACK_MODEL_SIZE
+        elif (
             self.model_size == USE_YOUTUBE_CAPTIONS
             and source_type in ("url", "episode")
             and is_url(source)
