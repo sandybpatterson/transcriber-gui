@@ -90,7 +90,7 @@ set "SHORTCUT="
 set /p SHORTCUT="Make a desktop shortcut? (Y/N, default Y): "
 if not defined SHORTCUT set "SHORTCUT=Y"
 if /i not "%SHORTCUT%"=="Y" if /i not "%SHORTCUT%"=="YES" goto skip_shortcut
-powershell -NoProfile -Command "$d=[Environment]::GetFolderPath('Desktop'); $s=(New-Object -ComObject WScript.Shell).CreateShortcut($d + '\TranscriberGUI.lnk'); $s.TargetPath='%VENV_PYW%'; $s.Arguments='main.py'; $s.WorkingDirectory='%HERE%'; $s.IconLocation='%HERE%\assets\icon.ico'; $s.Save(); Write-Host '      Desktop shortcut made.'"
+powershell -NoProfile -Command "$d=[Environment]::GetFolderPath('Desktop'); $s=(New-Object -ComObject WScript.Shell).CreateShortcut($d + '\Scribe.lnk'); $s.TargetPath='%VENV_PYW%'; $s.Arguments='main.py'; $s.WorkingDirectory='%HERE%'; $s.IconLocation='%HERE%\assets\icon.ico'; $s.Save(); Write-Host '      Desktop shortcut made.'"
 if errorlevel 1 echo      (Could not make the shortcut. The app still starts below.)
 :skip_shortcut
 
