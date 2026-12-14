@@ -76,6 +76,8 @@ def main() -> int:
                 print(f"  not linked; guessed channel: {guesses[0]['channel_name']}  {channel}")
                 for g in guesses[1:]:
                     print(f"     other guess: {g['channel_name']}  {g['channel_url']}")
+            else:
+                print("  not linked; no YouTube channel found -- every episode will use audio")
         else:
             print(f"  linked channel: {link.get('channel_name') or ''} {channel}")
         videos = []
