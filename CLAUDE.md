@@ -1538,3 +1538,20 @@ and a desktop shortcut.
 (load, uncheck, run 4 items: 2 YouTube + 2 audio, state + Library
 saved, refresh keeps done state, Fix match choice, Link shows save).
 Not yet run in the real GUI on Windows.
+
+### Feed cache (December 14, 2026)
+
+Owner asked whether feeds reload everything every time: they did -- every
+feed downloaded and re-parsed in full on every check, twice at launch
+(Shows tab and This Week each fetched everything), one at a time, with
+no compression. Now (`core/podcasts.py`): an in-process memo (10 min,
+per-URL lock so both tabs share one download), a disk cache in
+`%APPDATA%\TranscriberGUI\feed-cache` (gzip body + ETag/Last-Modified,
+conditional GET, 304 = reuse), offline/HTTP-error fallback to the cached
+copy, `Accept-Encoding: gzip`, and `fetch_many` (6 feeds at once) used by
+both tabs. Refresh buttons ("Check for new episodes", "Check feeds",
+Retry) pass `force=True`: skip the memo, still conditional. Verified with
+a local server: 2 simultaneous callers -> 1 request; 304 path; changed
+feed picked up; server down -> cached copy; new feed down -> error; 6
+feeds in parallel ~0.3 s; real MainWindow offscreen launch made 3
+requests for 3 feeds (was 6) and check-all still reports new episodes.

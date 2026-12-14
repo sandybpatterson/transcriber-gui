@@ -28,6 +28,7 @@ __all__ = [
     "parse_duration",
     "parse_rss_text",
     "fetch_rss_feed",
+    "fetch_many",
     "parse_opml_text",
     "parse_json_feeds",
     "extract_urls_from_text",
@@ -401,64 +402,183 @@ def parse_rss_text(xml_text: str, feed_url: str = "") -> PodcastFeed:
 # ---------------------------------------------------------------------------
 
 
-def fetch_rss_feed(feed_url: str, timeout: int = 30) -> PodcastFeed:
-    """Fetch and parse a podcast feed over HTTP(S).
+# ---------------------------------------------------------------------------
+# Feed cache (added 2026-12-14)
+# ---------------------------------------------------------------------------
+#
+# Before this, every feed downloaded and re-parsed in full on every check
+# -- and twice at launch, since the Shows tab and the This Week tab each
+# fetched every feed on their own, one at a time, uncompressed. With a
+# big Pocket Casts OPML that is minutes of waiting. Three layers now:
+#
+# 1. In-process memo: a feed fetched in the last MEMO_SECONDS is returned
+#    as-is, so both tabs at launch share one download. A per-URL lock
+#    makes the second caller wait for the first instead of racing it.
+# 2. Disk cache (%APPDATA%\TranscriberGUI\feed-cache): the last body
+#    (gzip) plus the server's ETag / Last-Modified. The next fetch sends
+#    If-None-Match / If-Modified-Since; a 304 means "unchanged" -- no
+#    body transferred, the cached copy is parsed instead.
+# 3. Offline fallback: if the network fails but a cached copy exists,
+#    that copy is used (logged), so one flaky feed never blanks a show.
+#
+# Requests also send Accept-Encoding: gzip (feeds are XML and shrink a
+# lot). force=True skips the memo (user pressed a refresh button) but
+# still uses the conditional request, so an unchanged feed stays cheap.
 
-    Raises RuntimeError with a plain-English message on network or
-    HTTP failure.
+import gzip as _gzip
+import hashlib as _hashlib
+import os as _os
+import threading as _threading
 
-    Logs how long each feed actually took. This is deliberate: the OPML
-    freeze (CLAUDE.md, Nov 29) produced no error and nothing in the log at
-    all, because nothing here raised -- it just ran slowly, repeatedly, on
-    the GUI thread. A log line per feed with its elapsed time is what
-    would have told us *which* feed (or that it was all of them) without
-    reading the UI code at all.
-    """
+MEMO_SECONDS = 600
+FEED_CACHE_DIR = Path(_os.environ.get("APPDATA", str(Path.home()))) / "TranscriberGUI" / "feed-cache"
+
+_memo: dict[str, tuple[float, "PodcastFeed"]] = {}
+_memo_lock = _threading.Lock()
+_url_locks: dict[str, _threading.Lock] = {}
+
+
+def _url_lock(feed_url: str) -> _threading.Lock:
+    with _memo_lock:
+        return _url_locks.setdefault(feed_url, _threading.Lock())
+
+
+def _cache_paths(feed_url: str) -> tuple[Path, Path]:
+    key = _hashlib.sha1(feed_url.encode("utf-8")).hexdigest()[:20]
+    return FEED_CACHE_DIR / f"{key}.json", FEED_CACHE_DIR / f"{key}.xml.gz"
+
+
+def _read_cache(feed_url: str) -> tuple[dict, str | None]:
+    meta_path, body_path = _cache_paths(feed_url)
+    try:
+        meta = json.loads(meta_path.read_text(encoding="utf-8"))
+        if meta.get("url") != feed_url:
+            return {}, None
+        body = _gzip.decompress(body_path.read_bytes()).decode("utf-8")
+        return meta, body
+    except (OSError, ValueError, EOFError):
+        return {}, None
+
+
+def _write_cache(feed_url: str, body: str, etag: str, last_modified: str) -> None:
+    meta_path, body_path = _cache_paths(feed_url)
+    try:
+        FEED_CACHE_DIR.mkdir(parents=True, exist_ok=True)
+        tmp = body_path.with_suffix(".tmp")
+        tmp.write_bytes(_gzip.compress(body.encode("utf-8"), compresslevel=5))
+        _os.replace(tmp, body_path)
+        meta = {"url": feed_url, "etag": etag, "last_modified": last_modified, "saved": time.time()}
+        tmp = meta_path.with_suffix(".tmp")
+        tmp.write_text(json.dumps(meta), encoding="utf-8")
+        _os.replace(tmp, meta_path)
+    except OSError:
+        logger.warning("Could not write feed cache for %s", feed_url)
+
+
+def clear_feed_memo() -> None:
+    """Forget in-process copies (tests; the disk cache stays)."""
+    with _memo_lock:
+        _memo.clear()
+
+
+def fetch_rss_feed(feed_url: str, timeout: int = 30, force: bool = False) -> PodcastFeed:
+    """Fetch and parse a podcast feed, using the cache described above.
+
+    Raises RuntimeError with a plain-English message on network or HTTP
+    failure when there is no cached copy to fall back on."""
     if not feed_url or not str(feed_url).strip().lower().startswith(("http://", "https://")):
         raise RuntimeError(f"Invalid feed URL: {feed_url!r}")
-    request = urllib.request.Request(
-        feed_url, headers={"User-Agent": _USER_AGENT}
-    )
+    with _url_lock(feed_url):
+        if not force:
+            with _memo_lock:
+                hit = _memo.get(feed_url)
+            if hit is not None and time.monotonic() - hit[0] < MEMO_SECONDS:
+                return hit[1]
+        feed = _fetch_rss_feed_uncached(feed_url, timeout)
+        with _memo_lock:
+            _memo[feed_url] = (time.monotonic(), feed)
+        return feed
+
+
+def _fetch_rss_feed_uncached(feed_url: str, timeout: int) -> PodcastFeed:
+    """Conditional GET against the disk cache; logs how long each feed
+    took (the OPML freeze, CLAUDE.md Nov 29, left nothing in the log --
+    a line per feed with its timing is what would have shown it)."""
+    meta, cached_body = _read_cache(feed_url)
+    headers = {"User-Agent": _USER_AGENT, "Accept-Encoding": "gzip"}
+    if cached_body is not None:
+        if meta.get("etag"):
+            headers["If-None-Match"] = meta["etag"]
+        if meta.get("last_modified"):
+            headers["If-Modified-Since"] = meta["last_modified"]
+    request = urllib.request.Request(feed_url, headers=headers)
     started = time.monotonic()
+    status = "downloaded"
     try:
         with urllib.request.urlopen(request, timeout=timeout) as response:
             raw = response.read()
+            if (response.headers.get("Content-Encoding") or "").lower() == "gzip":
+                raw = _gzip.decompress(raw)
             charset = None
             try:
                 charset = response.headers.get_content_charset()
             except Exception:
                 charset = None
             body = raw.decode(charset or "utf-8", errors="replace")
+            etag = response.headers.get("ETag") or ""
+            last_modified = response.headers.get("Last-Modified") or ""
+        _write_cache(feed_url, body, etag, last_modified)
     except urllib.error.HTTPError as exc:
-        logger.warning(
-            "Feed fetch failed after %.1fs: %s (HTTP %d)", time.monotonic() - started, feed_url, exc.code
-        )
-        raise RuntimeError(
-            f"Could not fetch podcast feed: server returned HTTP {exc.code} for {feed_url}"
-        ) from exc
-    except urllib.error.URLError as exc:
-        logger.warning(
-            "Feed fetch failed after %.1fs: %s (%s)", time.monotonic() - started, feed_url, exc.reason
-        )
-        raise RuntimeError(
-            f"Could not fetch podcast feed: network error reaching {feed_url} ({exc.reason})"
-        ) from exc
-    except (TimeoutError, OSError) as exc:
-        logger.warning(
-            "Feed fetch failed after %.1fs: %s (%s)", time.monotonic() - started, feed_url, exc
-        )
-        raise RuntimeError(
-            f"Could not fetch podcast feed: network error reaching {feed_url} ({exc})"
-        ) from exc
+        if exc.code == 304 and cached_body is not None:
+            body, status = cached_body, "unchanged (304)"
+        elif cached_body is not None:
+            logger.warning("Feed HTTP %d, using cached copy: %s", exc.code, feed_url)
+            body, status = cached_body, f"cached copy (HTTP {exc.code})"
+        else:
+            logger.warning(
+                "Feed fetch failed after %.1fs: %s (HTTP %d)", time.monotonic() - started, feed_url, exc.code
+            )
+            raise RuntimeError(
+                f"Could not fetch podcast feed: server returned HTTP {exc.code} for {feed_url}"
+            ) from exc
+    except (urllib.error.URLError, TimeoutError, OSError, EOFError) as exc:
+        reason = getattr(exc, "reason", exc)
+        if cached_body is not None:
+            logger.warning("Feed unreachable (%s), using cached copy: %s", reason, feed_url)
+            body, status = cached_body, "cached copy (offline)"
+        else:
+            logger.warning(
+                "Feed fetch failed after %.1fs: %s (%s)", time.monotonic() - started, feed_url, reason
+            )
+            raise RuntimeError(
+                f"Could not fetch podcast feed: network error reaching {feed_url} ({reason})"
+            ) from exc
     fetch_elapsed = time.monotonic() - started
     parse_started = time.monotonic()
     feed = parse_rss_text(body, feed_url=feed_url)
-    parse_elapsed = time.monotonic() - parse_started
     logger.info(
-        "Feed loaded: %s (%d episodes, fetch %.1fs, parse %.2fs)",
-        feed_url, len(feed.episodes), fetch_elapsed, parse_elapsed,
+        "Feed loaded: %s (%d episodes, %s, fetch %.1fs, parse %.2fs)",
+        feed_url, len(feed.episodes), status, fetch_elapsed, time.monotonic() - parse_started,
     )
     return feed
+
+
+def fetch_many(feed_urls: list[str], force: bool = False, workers: int = 6):
+    """Fetches several feeds at once. Yields (feed_url, feed, error) in
+    completion order; error is a message string or None. Order of the
+    yielded results is not the input order."""
+    from concurrent.futures import ThreadPoolExecutor, as_completed
+
+    if not feed_urls:
+        return
+    with ThreadPoolExecutor(max_workers=max(1, min(workers, len(feed_urls)))) as pool:
+        futures = {pool.submit(fetch_rss_feed, url, 30, force): url for url in feed_urls}
+        for fut in as_completed(futures):
+            url = futures[fut]
+            try:
+                yield url, fut.result(), None
+            except Exception as exc:  # noqa: BLE001 - reported per feed
+                yield url, None, str(exc)
 
 
 # ---------------------------------------------------------------------------

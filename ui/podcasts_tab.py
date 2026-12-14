@@ -38,7 +38,7 @@ try:
 except ImportError:  # QtMultimedia not installed: no audio preview.
     _MULTIMEDIA = False
 
-from core.podcasts import Episode, PodcastFeed, fetch_rss_feed, parse_podcast_import_file
+from core.podcasts import Episode, PodcastFeed, fetch_many, parse_podcast_import_file
 
 logger = logging.getLogger(__name__)
 
@@ -118,17 +118,19 @@ class FeedHydrationWorker(QObject):
     feed_failed = Signal(str, str)  # feed_url, error message
     finished = Signal()
 
-    def __init__(self, feed_urls: list[str], parent=None):
+    def __init__(self, feed_urls: list[str], parent=None, force: bool = False):
         super().__init__(parent)
         self._feed_urls = list(feed_urls)
+        self._force = force
 
     def run(self) -> None:
+        # Several feeds at once, through the shared feed cache (see
+        # core/podcasts.py). Signals are emitted from this worker's own
+        # thread, one per feed, as each finishes.
         try:
-            for feed_url in self._feed_urls:
-                try:
-                    feed = fetch_rss_feed(feed_url)
-                except Exception as exc:  # noqa: BLE001 - surfaced as status
-                    self.feed_failed.emit(feed_url, str(exc))
+            for feed_url, feed, error in fetch_many(self._feed_urls, force=self._force):
+                if error is not None:
+                    self.feed_failed.emit(feed_url, error)
                 else:
                     self.feed_loaded.emit(feed_url, feed)
         finally:
@@ -370,7 +372,9 @@ class PodcastsTab(QWidget):
         self._check_all_failed = []
         self._check_all_active = True
         self._set_status("Checking all feeds for new episodes...")
-        self._start_hydration(list(self._feed_urls))
+        # force: skip the in-memory copy so new episodes are seen; the
+        # conditional request still keeps unchanged feeds cheap.
+        self._start_hydration(list(self._feed_urls), force=True)
 
     def _on_remove_feed_clicked(self) -> None:
         item = self._show_list.currentItem()
@@ -477,7 +481,7 @@ class PodcastsTab(QWidget):
 
     def _on_retry_feed_clicked(self) -> None:
         if self._retry_feed_url:
-            self._start_hydration([self._retry_feed_url])
+            self._start_hydration([self._retry_feed_url], force=True)
 
     def _on_search_changed(self, _text: str) -> None:
         self._render_episodes()
@@ -585,7 +589,7 @@ class PodcastsTab(QWidget):
     # ------------------------------------------------------------------
     # Feed hydration (background thread)
     # ------------------------------------------------------------------
-    def _start_hydration(self, feed_urls: list[str]) -> None:
+    def _start_hydration(self, feed_urls: list[str], force: bool = False) -> None:
         if self._thread is not None and self._thread.isRunning():
             # Never run two hydrations at once; the pending URLs will
             # be picked up by the next init/add once this one finishes.
@@ -600,7 +604,7 @@ class PodcastsTab(QWidget):
         self._defer_show_refresh = True
         self._show_refresh_needed = False
         self._hydration_started = time.monotonic()
-        self._worker = FeedHydrationWorker(feed_urls)
+        self._worker = FeedHydrationWorker(feed_urls, force=force)
         self._thread = QThread()
         self._worker.moveToThread(self._thread)
         self._thread.started.connect(self._worker.run)

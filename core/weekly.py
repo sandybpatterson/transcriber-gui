@@ -460,25 +460,29 @@ def collect_week(
     now=None,
     days: int = WEEK_DAYS,
     overrides: Optional[dict] = None,
+    force: bool = False,
 ):
     """Fetches every feed, picks this week's episodes, matches linked
     feeds against their YouTube channel. Returns (items, errors) where
     errors is a list of "Show: reason" strings. One bad feed or channel
     never stops the others."""
-    from core.podcasts import fetch_rss_feed
+    from core.podcasts import fetch_many
 
     links = load_links() if links is None else links
     items: list[dict] = []
     errors: list[str] = []
-    for n, feed_url in enumerate(feed_urls, 1):
+    # All feeds at once through the shared feed cache (core/podcasts.py);
+    # results come back in completion order, items are sorted by date below.
+    feeds = []
+    for n, (feed_url, feed, error) in enumerate(fetch_many(feed_urls, force=force), 1):
         if on_progress:
-            on_progress(f"Checking show {n} of {len(feed_urls)}...")
-        try:
-            feed = fetch_rss_feed(feed_url)
-        except Exception as exc:  # noqa: BLE001 - one bad feed must not stop the rest
-            logger.warning("Feed failed: %s (%s)", feed_url, exc)
-            errors.append(f"{feed_url}: {exc}")
+            on_progress(f"Checked {n} of {len(feed_urls)} shows...")
+        if error is not None:
+            logger.warning("Feed failed: %s (%s)", feed_url, error)
+            errors.append(f"{feed_url}: {error}")
             continue
+        feeds.append((feed_url, feed))
+    for feed_url, feed in feeds:
         episodes = recent_episodes(feed, now=now, days=days)
         if not episodes:
             continue

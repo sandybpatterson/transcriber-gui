@@ -557,7 +557,7 @@ class ThisWeekTab(QWidget):
         self.range_combo = QComboBox()
         for label, days in RANGES:
             self.range_combo.addItem(label, days)
-        self.range_combo.currentIndexChanged.connect(self.refresh)
+        self.range_combo.currentIndexChanged.connect(lambda _i: self.refresh())
         top.addWidget(self.range_combo)
         self.show_combo = QComboBox()
         self.show_combo.addItem("All shows", "")
@@ -574,7 +574,7 @@ class ThisWeekTab(QWidget):
         top.addWidget(self.search_input, stretch=1)
         self.refresh_button = QPushButton("Check feeds")
         self.refresh_button.setToolTip("Look for new episodes in all your shows")
-        self.refresh_button.clicked.connect(self.refresh)
+        self.refresh_button.clicked.connect(lambda: self.refresh(force=True))
         top.addWidget(self.refresh_button)
         self.links_button = QPushButton("Link shows...")
         self.links_button.setToolTip("Link each show to its YouTube channel")
@@ -657,7 +657,9 @@ class ThisWeekTab(QWidget):
         self._update_buttons()
 
     # --- feed check ---
-    def refresh(self) -> None:
+    def refresh(self, force: bool = False) -> None:
+        """force=True (Check feeds button): ask every server again
+        instead of reusing a copy fetched in the last few minutes."""
         if self._collect_worker is not None:
             return
         feeds = subscribed_feeds()
@@ -668,7 +670,7 @@ class ThisWeekTab(QWidget):
         days = self.range_combo.currentData() or weekly.WEEK_DAYS
         self.refresh_button.setEnabled(False)
         self.status_label.setText(f"Checking {len(feeds)} show(s) for episodes...")
-        worker = FuncWorker(weekly.collect_week, feeds, days=days)
+        worker = FuncWorker(weekly.collect_week, feeds, days=days, force=bool(force))
         self._collect_worker = worker
         start_func_thread(self, worker, self._on_collect_done, self._on_collect_failed)
 
