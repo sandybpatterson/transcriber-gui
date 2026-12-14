@@ -150,7 +150,7 @@ class UpNextTab(QWidget):
         # line instead, until the first item lands -- then the table and
         # its buttons appear. Toggled in _refresh_table().
         self._empty_label = QLabel(
-            "Queue is empty — add a video above, or queue episodes from Podcasts."
+            "Queue is empty — add a video above, or queue episodes from Shows."
         )
         self._empty_label.setWordWrap(True)
         layout.addWidget(self._empty_label)

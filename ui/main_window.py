@@ -73,6 +73,7 @@ from ui.library_tab import LibraryTab
 from ui.podcasts_tab import PodcastsTab
 from ui.results_view import ResultsView
 from ui.settings_dialog import SettingsDialog
+from ui.this_week_tab import ThisWeekTab
 from ui.up_next_tab import UpNextTab
 
 _logger = logging.getLogger(__name__)
@@ -154,7 +155,7 @@ class MainWindow(QMainWindow):
         self.setWindowTitle(f"Scribe ({version})" if version else "Scribe")
         if ICON_PATH.exists():
             self.setWindowIcon(QIcon(str(ICON_PATH)))
-        self.resize(900, 700)
+        self.resize(1100, 760)
 
         self.video_path: Optional[str] = None
         self._worker: Optional[TranscriptionWorker] = None
@@ -245,6 +246,8 @@ class MainWindow(QMainWindow):
         # feed hydration in flight -- both own their threads the same way.
         if self.up_next_tab.is_busy():
             self.up_next_tab.stop()
+        if self.this_week_tab.is_busy():
+            self.this_week_tab.stop()
         self.podcasts_tab.stop_background_work()
         self._stop_player()
         # Send the log back, AFSD-style, when a GitHub token is saved in
@@ -276,11 +279,28 @@ class MainWindow(QMainWindow):
 
         self.podcasts_tab = PodcastsTab(self)
         self.podcasts_tab.queue_requested.connect(self._on_podcast_queue_requested)
-        self._tabs.addTab(self.podcasts_tab, "Podcasts")
+        # Renamed "Podcasts" -> "Shows" with the This Week tab (2026-12-14):
+        # it is where shows are added/imported; This Week is where
+        # episodes are picked and read.
+        self._tabs.addTab(self.podcasts_tab, "Shows")
 
         self.library_tab = LibraryTab(self)
         self.library_tab.open_transcript_requested.connect(self._open_library_entry)
         self._tabs.addTab(self.library_tab, "Library")
+
+        # This Week (added 2026-12-14): the main screen -- this week's
+        # episodes from every show, YouTube transcript first, audio as
+        # the fallback. First tab and the one shown at launch. Model and
+        # language come from the Transcribe tab's settings row, the same
+        # single place the queue reads them from.
+        self.this_week_tab = ThisWeekTab(
+            self,
+            get_model_size=lambda: self.model_combo.currentData(),
+            get_language=lambda: LANGUAGES.get(self.language_combo.currentText()),
+            get_feed_titles=lambda: {u: f.title for u, f in getattr(self.podcasts_tab, "_feeds", {}).items()},
+        )
+        self._tabs.insertTab(0, self.this_week_tab, "This Week")
+        self._tabs.setCurrentIndex(0)
 
         self.setCentralWidget(central)
 
@@ -1288,6 +1308,8 @@ class MainWindow(QMainWindow):
         if self._worker is not None or self._batch_queue is not None:
             return True
         if self.up_next_tab.is_busy():
+            return True
+        if self.this_week_tab.is_busy():
             return True
         return self._channel_dialog is not None and self._channel_dialog.is_busy()
 

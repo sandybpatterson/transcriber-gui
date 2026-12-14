@@ -79,6 +79,8 @@ AUDIO_CACHE_DIR_NAME = "audio-cache"
 # older than this are deleted when a queue starts. A dozen 3-hour
 # podcast audios is several GB, so skipping a policy was not an option.
 AUDIO_CACHE_MAX_AGE_DAYS = 30
+# Weekly flow: minimum gap between two YouTube caption pulls.
+YOUTUBE_PULL_GAP_SECONDS = 4
 
 
 def _audio_cache_dir() -> Path:
@@ -145,6 +147,7 @@ class QueueWorker(QObject):
         # partial transcript in the failure message. Only ever touched
         # from this worker's own thread -- no locking needed.
         self._current_partial_path: Optional[Path] = None
+        self._last_youtube_pull = -1e9
 
     def request_cancel(self) -> None:
         self._cancel_requested = True
@@ -276,8 +279,14 @@ class QueueWorker(QObject):
         youtube_url = item.get("youtube_url") or ""
         weekly_item = "youtube_url" in item
         if youtube_url and not effective_diarize:
+            # Space YouTube pulls a few seconds apart -- a burst of caption
+            # downloads is what draws HTTP 429 (too many requests).
+            wait = YOUTUBE_PULL_GAP_SECONDS - (time.monotonic() - self._last_youtube_pull)
+            if wait > 0:
+                QThread.msleep(int(wait * 1000))
+            self._last_youtube_pull = time.monotonic()
             progress("Getting the YouTube transcript...")
-            caption_segments = fetch_captions(youtube_url, language=effective_language)
+            caption_segments = fetch_captions(youtube_url, language=effective_language, retry_on_rate_limit=True)
             self._check_cancelled()
             if caption_segments:
                 segments = caption_segments

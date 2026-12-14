@@ -1489,3 +1489,52 @@ draws extra Web Store review, so no `<all_urls>` / broad host access.
   to 0 there only because the fake server lacks range requests; the same
   `currentTime` assignment passed in the click-to-seek test. Still not
   run against real YouTube.
+
+---
+
+## This Week tab: get this week's episodes as text (December 14, 2026)
+
+Owner goal: "get every podcast episode I missed this week, as text".
+YouTube transcript first, audio transcription only as the fallback.
+Mockup v1 (one button) was rejected as too basic; v2 approved. Tabs are
+now This Week (first, shown at launch) / Transcribe / Shows (the old
+Podcasts tab, renamed) / Library.
+
+- `core/weekly.py`: show links (`%APPDATA%\TranscriberGUI\show_links.json`,
+  feed URL -> YouTube channel, plus an `always_audio` flag), per-episode
+  overrides (`match_overrides.json`), `recent_episodes`, fuzzy matching
+  (title tokens + SequenceMatcher, show name ignored, different episode
+  numbers never match, date within 3 days, length checked so clips are
+  flagged "check" or left unmatched), `rank_candidates` (top 3 with a
+  plain reason, for Fix match), `collect_week` (one bad feed or channel
+  never stops the rest), `suggest_channels` (ytsearch, a guess only).
+  Channel listing uses yt-dlp flat extraction with
+  `youtubetab:approximate_date` -- without it flat entries have no date.
+- `core/queue_worker.py`: an item carrying the `youtube_url` key is a
+  weekly item -- pulls that video's captions first (4 s gap between
+  pulls, one 20 s retry on HTTP 429), else transcribes the RSS audio;
+  emits `item_method(id, "youtube"|"audio")`. Items without the key
+  behave exactly as before.
+- `ui/this_week_tab.py`: filters (7/14/30 days, show, done, search),
+  checkbox per episode, Good/Check/Audio tag, "Get N selected", click a
+  row for EpisodeDialog (Fix match: candidates, paste link, use audio,
+  always audio for show; Transcript: read, Copy, Save .txt), "Link
+  shows..." (ShowLinksDialog with Find). Done state persists in
+  `AUTOSAVE_BASE/this_week_state.json`; text goes to
+  `AUTOSAVE_BASE/This Week/*.txt` and a Library sidecar. Same thread
+  rules as the queue (sender() guards, no wait()/disconnect()).
+- `tools/match_test.py`: read-only proof run on real feeds.
+
+**Verified on real data** (owner's PC DESKTOP-MUC3624, 2026-12-14):
+Huberman Lab 2/2 episodes matched to the right videos (same date,
+lengths within seconds); the Menon episode's YouTube transcript came
+back in full (648 lines). One other video's caption file got HTTP 429
+repeatedly -- that is why the retry + audio fallback exist. The Daily:
+no channel found by search, so it needs linking by hand or uses audio.
+That PC had no Scribe before this; it was installed there as a git
+clone in C:\src\transcriber-gui with .venv (Python 3.13, no speaker ID)
+and a desktop shortcut.
+**Verified offscreen here**: the whole tab with stubbed feeds/YouTube
+(load, uncheck, run 4 items: 2 YouTube + 2 audio, state + Library
+saved, refresh keeps done state, Fix match choice, Link shows save).
+Not yet run in the real GUI on Windows.

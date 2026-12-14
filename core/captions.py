@@ -12,6 +12,7 @@ import html
 import logging
 import re
 import tempfile
+import time
 from pathlib import Path
 from typing import Callable, Optional
 
@@ -28,6 +29,7 @@ logger = logging.getLogger(__name__)
 # instead of flooding the UI (and, worse, autosave -- which rewrites the
 # whole growing file on every single segment) with thousands of entries.
 MAX_REASONABLE_SEGMENTS = 3000
+RATE_LIMIT_RETRY_SECONDS = 20
 
 # VTT uses '.' before milliseconds, SRT uses ',' -- accepting either makes
 # one parser handle both formats, since yt-dlp doesn't always honor a
@@ -43,6 +45,7 @@ def fetch_captions(
     url: str,
     language: Optional[str] = None,
     on_title: Optional[Callable[[str], None]] = None,
+    retry_on_rate_limit: bool = False,
 ) -> Optional[list[Segment]]:
     """Returns existing caption segments for `url`, or None if it has no
     captions in the requested language at all (falling back to actually
@@ -67,12 +70,25 @@ def fetch_captions(
             "noplaylist": True,
             **ytdlp_auth_opts(),
         }
-        try:
-            with yt_dlp.YoutubeDL(ydl_opts) as ydl:
-                info = ydl.extract_info(url, download=True)
-        except Exception as exc:  # noqa: BLE001 - no captions is a normal, expected outcome
-            logger.info("Couldn't fetch captions for %s (%s) -- falling back to transcribing", url, exc)
-            return None
+        # YouTube sometimes answers a caption download with HTTP 429 (too
+        # many requests) -- seen on the owner's PC 2026-12-14 for one
+        # video while another pulled fine. One wait-and-retry is cheap
+        # next to transcribing an hour of audio; after that the caller
+        # falls back to the audio as usual.
+        attempts = 2 if retry_on_rate_limit else 1
+        info = None
+        for attempt in range(attempts):
+            try:
+                with yt_dlp.YoutubeDL(ydl_opts) as ydl:
+                    info = ydl.extract_info(url, download=True)
+                break
+            except Exception as exc:  # noqa: BLE001 - no captions is a normal, expected outcome
+                if "429" in str(exc) and attempt + 1 < attempts:
+                    logger.info("YouTube rate-limited captions for %s -- retrying in %ds", url, RATE_LIMIT_RETRY_SECONDS)
+                    time.sleep(RATE_LIMIT_RETRY_SECONDS)
+                    continue
+                logger.info("Couldn't fetch captions for %s (%s) -- falling back to transcribing", url, exc)
+                return None
 
         if on_title:
             on_title(info.get("title") or url)
