@@ -63,7 +63,6 @@ def main() -> int:
         pass
     app = QApplication(sys.argv)
     app.setApplicationName("Scribe")
-    app.setApplicationDisplayName("Scribe")
     app.setStyleSheet(DARK_STYLESHEET)
     if ICON_PATH.exists():
         app.setWindowIcon(QIcon(str(ICON_PATH)))
