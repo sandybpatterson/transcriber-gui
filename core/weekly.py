@@ -45,6 +45,7 @@ DATE_WINDOW_DAYS = 3
 MIN_SCORE_WITH_DATE = 0.55
 MIN_SCORE_NO_DATE = 0.72
 
+OVERRIDES_PATH = Path(os.environ.get("APPDATA", str(Path.home()))) / "TranscriberGUI" / "match_overrides.json"
 LINKS_PATH = Path(os.environ.get("APPDATA", str(Path.home()))) / "TranscriberGUI" / "show_links.json"
 
 
@@ -80,6 +81,46 @@ def set_link(feed_url: str, channel_url: str, channel_name: str = "", path: Path
         links.pop(feed_url, None)
         logger.info("Unlinked %s", feed_url)
     save_links(links, path)
+
+
+def set_always_audio(feed_url: str, always_audio: bool, path: Path | None = None) -> None:
+    """A show whose YouTube videos never fit (clips only, edited cuts):
+    skip matching and always transcribe the podcast audio."""
+    links = load_links(path)
+    entry = links.setdefault(feed_url, {"channel_url": "", "channel_name": ""})
+    entry["always_audio"] = bool(always_audio)
+    save_links(links, path)
+
+
+# Per-episode choices from "Fix match": item id -> {"youtube_url": url}
+# or {"audio": True}. They beat the automatic match on every later run.
+
+
+def load_overrides(path: Path | None = None) -> dict:
+    return load_links(path or OVERRIDES_PATH)
+
+
+def set_override(item_id: str, youtube_url: str = "", audio: bool = False, path: Path | None = None) -> None:
+    overrides = load_overrides(path)
+    if audio:
+        overrides[item_id] = {"audio": True}
+    elif youtube_url:
+        overrides[item_id] = {"youtube_url": youtube_url}
+    else:
+        overrides.pop(item_id, None)
+    save_links(overrides, path or OVERRIDES_PATH)
+
+
+def apply_override(item: dict, override: Optional[dict]) -> dict:
+    if not override:
+        return item
+    if override.get("audio"):
+        item.update(youtube_url="", youtube_title="", match_confidence="none", match_reason="you chose audio")
+    elif override.get("youtube_url"):
+        url = override["youtube_url"]
+        title = next((c["title"] for c in item.get("candidates", []) if c["url"] == url), url)
+        item.update(youtube_url=url, youtube_title=title, match_confidence="good", match_reason="you picked this video")
+    return item
 
 
 # ---------------------------------------------------------------------------
@@ -173,6 +214,68 @@ class Match:
     episode_index: int
     video: dict
     score: float
+    # "good", or "check" when something looks off (length very
+    # different -- usually a clip -- or no date to compare).
+    confidence: str = "good"
+    reason: str = ""
+
+
+# Length agreement. Podcast and video lengths rarely match to the second
+# (intros, ads), but a 9-minute clip of a 48-minute episode is far off.
+LENGTH_CLOSE_RATIO = 0.9
+LENGTH_OFF_RATIO = 0.6
+
+
+def _length_ratio(ep_seconds, video_seconds) -> Optional[float]:
+    try:
+        a, b = float(ep_seconds or 0), float(video_seconds or 0)
+    except (TypeError, ValueError):
+        return None
+    if a <= 0 or b <= 0:
+        return None
+    return min(a, b) / max(a, b)
+
+
+def score_pair(ep, video: dict, show_title: str = "") -> Optional[Match]:
+    """Scores one episode/video pair with a plain-English reason, or
+    None when the pair is ruled out (different episode number, dates too
+    far apart). Used for both auto-matching and the "Fix match" list."""
+    title = title_score(ep.title, video.get("title") or "", show_title)
+    if title <= 0:
+        return None
+    score = title
+    parts = [f"title {round(title * 100)}%"]
+    confidence = "good"
+    ep_date, v_date = _as_utc(getattr(ep, "pub_date", None)), video_date(video)
+    if ep_date is not None and v_date is not None:
+        days = abs((ep_date - v_date).total_seconds()) / 86400
+        if days > DATE_WINDOW_DAYS:
+            return None
+        score += 0.1 * (1 - days / DATE_WINDOW_DAYS)
+        parts.append("same date" if days < 1 else f"date {round(days)} day(s) off")
+    else:
+        confidence = "check"
+        parts.append("no video date")
+    ratio = _length_ratio(getattr(ep, "duration_seconds", None), video.get("duration"))
+    if ratio is not None:
+        if ratio >= LENGTH_CLOSE_RATIO:
+            score += 0.1
+            parts.append("length matches")
+        elif ratio < LENGTH_OFF_RATIO:
+            score -= 0.15
+            confidence = "check"
+            parts.append("length off (maybe a clip)")
+        else:
+            parts.append("length close")
+    return Match(-1, video, max(0.0, min(1.0, score)), confidence, ", ".join(parts))
+
+
+def rank_candidates(ep, videos: list[dict], show_title: str = "", limit: int = 3) -> list[Match]:
+    """Best few videos for one episode, best first -- the "Fix match"
+    list. Looser than auto-matching: anything not ruled out is shown."""
+    scored = [m for v in videos if v.get("id") and v.get("title") and (m := score_pair(ep, v, show_title))]
+    scored.sort(key=lambda m: m.score, reverse=True)
+    return scored[:limit]
 
 
 def match_episodes(episodes, videos: list[dict], show_title: str = "") -> dict[int, Match]:
@@ -184,24 +287,17 @@ def match_episodes(episodes, videos: list[dict], show_title: str = "") -> dict[i
     both claim the same video."""
     candidates: list[Match] = []
     for i, ep in enumerate(episodes):
-        ep_date = _as_utc(getattr(ep, "pub_date", None))
+        has_date = getattr(ep, "pub_date", None) is not None
         for video in videos:
             if not video.get("id") or not video.get("title"):
                 continue
-            score = title_score(ep.title, video["title"], show_title)
-            if score <= 0:
+            m = score_pair(ep, video, show_title)
+            if m is None:
                 continue
-            v_date = video_date(video)
-            if ep_date is not None and v_date is not None:
-                days = abs((ep_date - v_date).total_seconds()) / 86400
-                if days > DATE_WINDOW_DAYS:
-                    continue
-                score = min(1.0, score + 0.1 * (1 - days / DATE_WINDOW_DAYS))
-                threshold = MIN_SCORE_WITH_DATE
-            else:
-                threshold = MIN_SCORE_NO_DATE
-            if score >= threshold:
-                candidates.append(Match(i, video, score))
+            threshold = MIN_SCORE_WITH_DATE if (has_date and video_date(video) is not None) else MIN_SCORE_NO_DATE
+            if m.score >= threshold:
+                m.episode_index = i
+                candidates.append(m)
 
     candidates.sort(key=lambda m: m.score, reverse=True)
     result: dict[int, Match] = {}
@@ -251,7 +347,17 @@ def make_item_id(feed_url: str, episode) -> str:
     return "wk_" + hashlib.sha1(key.encode("utf-8")).hexdigest()[:16]
 
 
-def build_items(feed, episodes, matches: dict[int, Match]) -> list[dict]:
+def _candidate_dict(m: Match) -> dict:
+    return {
+        "url": youtube_watch_url(m.video),
+        "title": m.video.get("title", ""),
+        "date": (video_date(m.video).date().isoformat() if video_date(m.video) else ""),
+        "duration": m.video.get("duration"),
+        "reason": m.reason,
+    }
+
+
+def build_items(feed, episodes, matches: dict[int, Match], candidates: Optional[dict] = None) -> list[dict]:
     """Queue items in the shape QueueWorker takes. "youtube_url" is set
     only for matched episodes."""
     items = []
@@ -270,6 +376,10 @@ def build_items(feed, episodes, matches: dict[int, Match]) -> list[dict]:
                 "source_type": "episode",
                 "youtube_url": youtube_watch_url(match.video) if match else "",
                 "youtube_title": match.video.get("title", "") if match else "",
+                "youtube_duration": match.video.get("duration") if match else None,
+                "match_confidence": match.confidence if match else "none",
+                "match_reason": match.reason if match else "",
+                "candidates": [_candidate_dict(c) for c in (candidates or {}).get(i, [])],
                 "status": "queued",
                 "method": "",
                 "error": "",
@@ -343,7 +453,14 @@ def suggest_channels(show_title: str, limit: int = 5) -> list[dict]:
     return out
 
 
-def collect_week(feed_urls: list[str], links: Optional[dict] = None, on_progress=None, now=None):
+def collect_week(
+    feed_urls: list[str],
+    links: Optional[dict] = None,
+    on_progress=None,
+    now=None,
+    days: int = WEEK_DAYS,
+    overrides: Optional[dict] = None,
+):
     """Fetches every feed, picks this week's episodes, matches linked
     feeds against their YouTube channel. Returns (items, errors) where
     errors is a list of "Show: reason" strings. One bad feed or channel
@@ -362,21 +479,25 @@ def collect_week(feed_urls: list[str], links: Optional[dict] = None, on_progress
             logger.warning("Feed failed: %s (%s)", feed_url, exc)
             errors.append(f"{feed_url}: {exc}")
             continue
-        episodes = recent_episodes(feed, now=now)
+        episodes = recent_episodes(feed, now=now, days=days)
         if not episodes:
             continue
         matches: dict[int, Match] = {}
+        candidates: dict[int, list[Match]] = {}
         link = links.get(feed_url) or {}
-        if link.get("channel_url"):
+        if link.get("channel_url") and not link.get("always_audio"):
             try:
                 videos = list_channel_videos(link["channel_url"])
                 matches = match_episodes(episodes, videos, feed.title)
+                candidates = {i: rank_candidates(ep, videos, feed.title) for i, ep in enumerate(episodes)}
             except Exception as exc:  # noqa: BLE001 - fall back to audio for this show
                 logger.warning("Channel listing failed for %s (%s)", link["channel_url"], exc)
                 errors.append(f"{feed.title}: couldn't list YouTube channel, using audio")
         logger.info(
             "%s: %d episode(s) this week, %d matched on YouTube", feed.title, len(episodes), len(matches)
         )
-        items.extend(build_items(feed, episodes, matches))
+        overrides = load_overrides() if overrides is None else overrides
+        for item in build_items(feed, episodes, matches, candidates):
+            items.append(apply_override(item, overrides.get(item["id"])))
     items.sort(key=lambda it: it["pub_date"], reverse=True)
     return items, errors
